@@ -101,10 +101,13 @@ graph TB
 
 | Message | Direction | Purpose |
 |---------|-----------|---------|
-| `FRAME_EVENT` | Host → Client | New frame available |
+| `FRAME_EVENT` | Host → Client | New frame available, with its DmaBuf FD |
 | `LOCK_REQUEST` | Client → Host | Request frame access |
-| `LOCK_RESPONSE` | Host → Client | Grant access with FD |
+| `LOCK_RESPONSE` | Host → Client | Lock granted or refused |
 | `UNLOCK_REQUEST` | Client → Host | Release frame |
+| `UNLOCK_RESPONSE` | Host → Client | Release confirmed or refused |
+
+Each response names the request it answers (serial and message). The client waits for each response within the client timeout. A response that arrives after its request timed out is matched to that request, and a request whose response the host dropped is treated as possibly granted, so its lock is released. Frame events that arrive while the client waits for a response are kept for the next `vsl_frame_wait()`. Responses from hosts that do not name their request are matched in arrival order, and the client reconnects when such a response cannot be matched.
 
 ### Frame Lifecycle
 

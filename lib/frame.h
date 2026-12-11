@@ -67,6 +67,11 @@ struct vsl_frame {
     VSLClient*               client;
     enum vsl_frame_allocator allocator;
     char*                    path;
+    // Set while the client holds a lock on the frame, and the neighbours in
+    // the list of frames the client has returned.
+    bool      client_locked;
+    VSLFrame* client_prev;
+    VSLFrame* client_next;
 };
 
 struct vsl_frame_control {
@@ -79,6 +84,29 @@ struct vsl_frame_event {
     struct vsl_frame_info info;
 };
 
+// A reply to a control message has info.serial 0 and names its request in
+// info.pts (the request's serial) and info.dts (the request's message plus
+// one). info.dts is 0 in replies that do not name their request.
+static inline void
+reply_set_request(struct vsl_frame_event*         reply,
+                  const struct vsl_frame_control* control)
+{
+    reply->info.pts = control->serial;
+    reply->info.dts = (int64_t) control->message + 1;
+}
+
+static inline bool
+reply_names_request(const struct vsl_frame_event* reply)
+{ return reply->info.dts != 0; }
+
+static inline int64_t
+reply_serial(const struct vsl_frame_event* reply)
+{ return reply->info.pts; }
+
+static inline enum vsl_frame_message
+reply_message(const struct vsl_frame_event* reply)
+{ return (enum vsl_frame_message)(reply->info.dts - 1); }
+
 struct vsl_aux {
     struct cmsghdr hdr;
     int            handle;
@@ -86,5 +114,10 @@ struct vsl_aux {
 
 int
 frame_stride(uint32_t fourcc, int width);
+
+// Unlocks @p frame if this client locked it and detaches it from its client.
+// @p frame->client must be set.
+VSL_PRIVATE void
+client_release_frame(VSLFrame* frame);
 
 #endif /* VSL_FRAME_H */

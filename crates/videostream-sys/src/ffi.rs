@@ -1129,14 +1129,14 @@ impl VideoStreamLibrary {
             .as_ref()
             .expect("Expected function, got error."))(path, userptr, reconnect)
     }
-    #[doc = " Releases the client, disconnecting from the host and releasing allocated\n memory.\n\n Closes the socket connection, frees all resources, and invalidates any\n pending frames. Not thread-safe - use vsl_client_disconnect() for\n thread-safe disconnection before calling this.\n\n @param client The client to release\n @since 1.0\n @memberof VSLClient"]
+    #[doc = " Releases the client, disconnecting from the host and releasing allocated\n memory.\n\n Closes the socket connection, which releases the client's locks on the\n host, and frees all resources. Frames returned by vsl_frame_wait() stay\n valid for vsl_frame_release(); their data must not be used afterwards. Not\n thread-safe - use vsl_client_disconnect() for thread-safe disconnection\n before calling this.\n\n @param client The client to release\n @since 1.0\n @memberof VSLClient"]
     pub unsafe fn vsl_client_release(&self, client: *mut VSLClient) {
         (self
             .vsl_client_release
             .as_ref()
             .expect("Expected function, got error."))(client)
     }
-    #[doc = " Disconnects from the VSLHost and stops all reconnection attempts.\n\n Thread-safe disconnect operation. Should be called before\n vsl_client_release() when shutting down a client session from a different\n thread. A vsl_frame_wait() or vsl_frame_trylock() in progress on another\n thread returns promptly with errno set to ECANCELED; disconnect returns\n once that call has released the client. A vsl_frame_unlock() in progress\n completes first and takes at most one second. A later vsl_frame_wait()\n connects again once and fails with ECONNREFUSED if the host is\n unreachable.\n\n @param client The client to disconnect\n @since 1.1\n @memberof VSLClient"]
+    #[doc = " Disconnects from the VSLHost and stops the calls in progress on the client,\n including reconnection attempts.\n\n Thread-safe disconnect operation. Should be called before\n vsl_client_release() when shutting down a client session from a different\n thread. A vsl_frame_wait(), vsl_frame_trylock() or vsl_frame_unlock() in\n progress on another thread returns promptly with errno set to ECANCELED;\n disconnect returns once that call has released the client. Closing the\n connection releases the client's locks on the host. A later\n vsl_frame_wait() connects again, retrying as set by the reconnect argument\n of vsl_client_init().\n\n @param client The client to disconnect\n @since 1.1\n @memberof VSLClient"]
     pub unsafe fn vsl_client_disconnect(&self, client: *mut VSLClient) {
         (self
             .vsl_client_disconnect
@@ -1160,7 +1160,7 @@ impl VideoStreamLibrary {
             .as_ref()
             .expect("Expected function, got error."))(client)
     }
-    #[doc = " Sets how long vsl_frame_wait() waits for the next message from the host.\n\n If no message arrives in time, vsl_frame_wait() returns NULL with errno\n set to ETIMEDOUT and the client stays connected. The limit applies to each\n wait for a message, not to the whole call: messages that vsl_frame_wait()\n skips restart it. A new value applies to waits that start after this call.\n Thread-safe.\n\n @param client The client instance\n @param timeout Timeout in seconds, rounded up to whole milliseconds. 0\n                checks for a pending message without blocking. Negative or\n                NaN selects the default of 1 second.\n @since 1.0\n @memberof VSLClient"]
+    #[doc = " Sets how long the client waits on the host.\n\n The timeout bounds:\n - each wait by vsl_frame_wait() for the next message; messages it skips\n   restart it\n - vsl_frame_wait() retrying the connection with reconnection enabled while\n   the host is unreachable\n - the wait by vsl_frame_trylock(), vsl_frame_unlock() and\n   vsl_frame_release() for the host's reply\n\n When it expires the call fails with errno set to ETIMEDOUT and the client\n stays connected. A new value applies to calls that start after this one.\n Thread-safe.\n\n @param client The client instance\n @param timeout Timeout in seconds, rounded up to whole milliseconds. 0\n                checks for a pending message without blocking. Negative or\n                NaN selects the default of 1 second.\n @since 1.0\n @memberof VSLClient"]
     pub unsafe fn vsl_client_set_timeout(&self, client: *mut VSLClient, timeout: f32) {
         (self
             .vsl_client_set_timeout
@@ -1285,28 +1285,28 @@ impl VideoStreamLibrary {
             .as_ref()
             .expect("Expected function, got error."))(frame, userptr)
     }
-    #[doc = " Waits for a frame to arrive and returns a new frame object.\n\n Blocks until the host broadcasts a new frame. Frames with timestamp less\n than 'until' are ignored (useful for skipping old frames after a pause),\n as are frames that have already expired.\n\n Caller must lock the frame (vsl_frame_trylock) before accessing data,\n then unlock and release when done.\n\n @param client The client instance\n @param until Minimum timestamp in nanoseconds (0 to accept next frame)\n @return Pointer to VSLFrame object, or NULL on error with errno set to:\n         - ETIMEDOUT: no message arrived from the host within the client\n           timeout (see vsl_client_set_timeout()); the connection stays\n           open and the client remains usable\n         - ECANCELED: vsl_client_disconnect() was called during the wait\n         - ECONNREFUSED: the host could not be reached and reconnection is\n           disabled\n         - ECONNRESET: the host closed the connection and reconnection is\n           disabled\n         - ESTALE, EBADMSG or ENOLCK: the host reported a frame error\n         - EINVAL: @p client is NULL\n @since 1.0\n @memberof VSLFrame"]
+    #[doc = " Waits for a frame to arrive and returns a new frame object.\n\n Blocks until the host broadcasts a new frame. Frames with timestamp less\n than 'until' are ignored (useful for skipping old frames after a pause),\n as are frames that have already expired.\n\n Caller must lock the frame (vsl_frame_trylock) before accessing data,\n then unlock and release when done.\n\n @param client The client instance\n @param until Minimum timestamp in nanoseconds (0 to accept next frame)\n @return Pointer to VSLFrame object, or NULL on error with errno set to:\n         - ETIMEDOUT: no message arrived from the host within the client\n           timeout (see vsl_client_set_timeout()), or, with reconnection\n           enabled, the host stayed unreachable for that long; the client\n           remains usable\n         - ECANCELED: vsl_client_disconnect() was called during the wait\n         - ECONNREFUSED: the host could not be reached and reconnection is\n           disabled\n         - ECONNRESET: the host closed the connection and reconnection is\n           disabled\n         - EINVAL: @p client is NULL\n @since 1.0\n @memberof VSLFrame"]
     pub unsafe fn vsl_frame_wait(&self, client: *mut VSLClient, until: i64) -> *mut VSLFrame {
         (self
             .vsl_frame_wait
             .as_ref()
             .expect("Expected function, got error."))(client, until)
     }
-    #[doc = " Releases the frame, performing required cleanup.\n\n Unmaps memory if mapped, unlocks if locked. If frame was posted to a host,\n removes it. If client frame, decrements reference count. Invokes cleanup\n callback if registered.\n\n @param frame Frame to release\n @since 1.0\n @memberof VSLFrame"]
+    #[doc = " Releases the frame, performing required cleanup.\n\n Unmaps memory if mapped. If frame was posted to a host, removes it. For a\n frame from vsl_frame_wait() that the client has locked, unlocks it, waiting\n for the host's reply within the client timeout. Invokes cleanup callback if\n registered. A frame from a client that has been released with\n vsl_client_release() can still be released.\n\n @param frame Frame to release\n @since 1.0\n @memberof VSLFrame"]
     pub unsafe fn vsl_frame_release(&self, frame: *mut VSLFrame) {
         (self
             .vsl_frame_release
             .as_ref()
             .expect("Expected function, got error."))(frame)
     }
-    #[doc = " Attempts to lock the video frame.\n\n Locks the frame for exclusive access (prevents host from releasing it).\n Must be called before accessing frame data from a client. Always succeeds\n for host-owned frames.\n\n @param frame Frame to lock\n @return 0 on success, -1 on failure (frame expired or already unlocked)\n @since 1.0\n @memberof VSLFrame"]
+    #[doc = " Attempts to lock the video frame.\n\n Locks the frame for exclusive access (prevents host from releasing it).\n Must be called before accessing frame data from a client. For a frame from\n vsl_frame_wait(), sends the request to the host and waits for its reply\n within the client timeout (see vsl_client_set_timeout()). Frames the host\n sends meanwhile are kept for the next vsl_frame_wait(). Locking a frame the\n client already holds succeeds without taking a second lock.\n\n @param frame Frame to lock\n @return 0 when the host granted the lock, or -1 with errno set to:\n         - ESTALE: the host has already released the frame\n         - ENOLCK: the client holds the maximum number of locked frames\n         - ETIMEDOUT: no reply within the client timeout; if the host grants\n           the lock later, vsl_frame_unlock() or vsl_frame_release() releases\n           it\n         - ECANCELED: vsl_client_disconnect() was called during the call\n         - ENOTCONN: the client is not connected\n         - ECONNRESET or EPIPE: the connection was lost; the next\n           vsl_frame_wait() connects again\n         - EBUSY: too many requests on this client are awaiting replies\n         - EINVAL: @p frame is NULL or not from a client\n @since 1.0\n @memberof VSLFrame"]
     pub unsafe fn vsl_frame_trylock(&self, frame: *mut VSLFrame) -> ::std::os::raw::c_int {
         (self
             .vsl_frame_trylock
             .as_ref()
             .expect("Expected function, got error."))(frame)
     }
-    #[doc = " Attempts to unlock the video frame.\n\n Releases the lock acquired by vsl_frame_trylock(), allowing the host to\n release the frame when it expires.\n\n @param frame Frame to unlock\n @return 0 on success, -1 on failure (sets errno)\n @since 1.0\n @memberof VSLFrame"]
+    #[doc = " Attempts to unlock the video frame.\n\n Releases the lock acquired by vsl_frame_trylock(), allowing the host to\n release the frame when it expires. For a frame from vsl_frame_wait(), waits\n for the host's reply within the client timeout. Also unmaps the frame.\n\n @param frame Frame to unlock\n @return 0 on success, when the client holds no lock on the frame or when the\n         frame has no client, or -1 with errno set as for\n         vsl_frame_trylock(), or EBADMSG when the host rejected the\n         request\n @since 1.0\n @memberof VSLFrame"]
     pub unsafe fn vsl_frame_unlock(&self, frame: *mut VSLFrame) -> ::std::os::raw::c_int {
         (self
             .vsl_frame_unlock

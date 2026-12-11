@@ -121,12 +121,13 @@ impl Client {
         Ok(Client { ptr })
     }
 
-    /// Disconnects from the host and disables reconnection.
+    /// Disconnects from the host, releasing the client's frame locks.
     ///
-    /// Safe to call from any thread. A [`Client::get_frame`] in progress on
-    /// another thread returns promptly with an [`Error::Io`] whose
-    /// `raw_os_error()` is `ECANCELED`. A later [`Client::get_frame`] connects
-    /// again once and fails if the host is unreachable.
+    /// Safe to call from any thread. A [`Client::get_frame`], or a frame lock or
+    /// unlock, in progress on another thread returns promptly with an
+    /// [`Error::Io`] whose `raw_os_error()` is `ECANCELED`. A later
+    /// [`Client::get_frame`] connects again, retrying as set by the
+    /// [`Reconnect`] argument of [`Client::new`].
     ///
     /// # Errors
     ///
@@ -212,12 +213,14 @@ impl Client {
         }
     }
 
-    /// Sets how long [`Client::get_frame`] waits for the next message from the host.
+    /// Sets how long the client waits on the host.
     ///
-    /// If no message arrives in time, [`Client::get_frame`] fails with an
-    /// [`Error::Io`] of kind [`io::ErrorKind::TimedOut`] and the client stays
-    /// connected. The limit applies to each wait for a message, not to the whole
-    /// call: messages that [`Client::get_frame`] skips restart it.
+    /// The timeout bounds each wait by [`Client::get_frame`] for the next message
+    /// (messages it skips restart it), [`Client::get_frame`] retrying the
+    /// connection while the host is unreachable with reconnection enabled, and
+    /// frame lock and unlock waiting for the host's reply. When it expires the
+    /// call fails with an [`Error::Io`] of kind [`io::ErrorKind::TimedOut`] and
+    /// the client stays connected.
     ///
     /// # Arguments
     ///
@@ -260,7 +263,8 @@ impl Client {
     ///
     /// Returns [`Error::Io`] carrying the OS error:
     /// - `ETIMEDOUT` ([`io::ErrorKind::TimedOut`]): no message within the client
-    ///   timeout (see [`Client::set_timeout`]); the client stays connected.
+    ///   timeout (see [`Client::set_timeout`]), or the host stayed unreachable
+    ///   that long with reconnection enabled; the client stays usable.
     /// - `ECANCELED`: [`Client::disconnect`] was called during the wait.
     /// - `ECONNREFUSED` or `ECONNRESET`: the host is unreachable or closed the
     ///   connection, and reconnection is disabled.

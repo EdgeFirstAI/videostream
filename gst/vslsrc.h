@@ -39,6 +39,7 @@ typedef struct {
     int64_t      last_serial;
     float        socket_timeout_secs;
     gboolean     reconnect;
+    gint         flushing;
 } VslSrc;
 
 typedef struct {

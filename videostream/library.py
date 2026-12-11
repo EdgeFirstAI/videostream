@@ -133,6 +133,15 @@ def load_symbols(lib: CDLL):
     lib.vsl_frame_release.argtypes = [c_void_p]
     lib.vsl_frame_release.restype = None
 
+    lib.vsl_frame_trylock.argtypes = [c_void_p]
+    lib.vsl_frame_trylock.restype = c_int
+
+    lib.vsl_frame_unlock.argtypes = [c_void_p]
+    lib.vsl_frame_unlock.restype = c_int
+
+    lib.vsl_frame_serial.argtypes = [c_void_p]
+    lib.vsl_frame_serial.restype = c_int64
+
     lib.vsl_frame_width.argtypes = [c_void_p]
     lib.vsl_frame_width.restype = c_int
 

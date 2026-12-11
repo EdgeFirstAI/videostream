@@ -233,9 +233,23 @@ impl Frame {
     /// clients. Must be called before accessing frame data with [`Frame::mmap`].
     /// Always pair with [`Frame::unlock`] when done.
     ///
+    /// For a frame received from a [`Client`](crate::client::Client), sends the
+    /// request to the host and waits for its reply within the client timeout.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the lock cannot be acquired (frame is busy).
+    /// Returns [`Error::Io`] carrying the OS error:
+    /// - `ESTALE`: the host has already released the frame.
+    /// - `ENOLCK`: the client holds the maximum number of locked frames.
+    /// - `ETIMEDOUT` ([`io::ErrorKind::TimedOut`]): no reply within the client
+    ///   timeout; a lock the host grants later is released by [`Frame::unlock`]
+    ///   or when the frame is dropped.
+    /// - `ECANCELED`: [`Client::disconnect`](crate::client::Client::disconnect)
+    ///   was called during the call.
+    /// - `ENOTCONN`: the client is not connected.
+    /// - `ECONNRESET` or `EPIPE`: the connection was lost; the next
+    ///   [`Client::get_frame`](crate::client::Client::get_frame) connects again.
+    /// - `EBUSY`: too many requests on the client are awaiting replies.
     ///
     /// # Scope of the lock
     ///
@@ -277,9 +291,12 @@ impl Frame {
     /// Unlocks a previously locked frame, allowing other processes to modify it.
     /// Always call after [`Frame::trylock`] when finished accessing frame data.
     ///
+    /// For a frame received from a [`Client`](crate::client::Client), waits for
+    /// the host's reply within the client timeout.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the unlock fails.
+    /// Returns [`Error::Io`] carrying the OS error, as for [`Frame::trylock`].
     ///
     /// # Example
     ///

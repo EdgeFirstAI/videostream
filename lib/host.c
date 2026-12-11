@@ -65,6 +65,9 @@ timespec_add_nsec(struct timespec* ts, int64_t adj)
     }
 }
 
+// Records that @p socket holds a lock on @p frame.
+// Returns 0 when recorded, 1 when the socket already held it, or -1 when the
+// socket is unknown or holds MAX_FRAMES_PER_CLIENT frames.
 static int
 add_frame_to_socket(int socket, VSLHost* host, VSLFrame* frame)
 {
@@ -79,19 +82,16 @@ add_frame_to_socket(int socket, VSLHost* host, VSLFrame* frame)
     }
 
     for (int j = 0; j < MAX_FRAMES_PER_CLIENT; j++) {
+        if (host->sockets[sock_idx].frames[j] == frame) { return 1; }
+    }
+
+    for (int j = 0; j < MAX_FRAMES_PER_CLIENT; j++) {
         if (host->sockets[sock_idx].frames[j] == NULL) {
             host->sockets[sock_idx].frames[j] = frame;
             return 0;
-        } else if (host->sockets[sock_idx].frames[j] == frame) {
-            fprintf(stderr,
-                    "%s frame %ld already locked for socket %d\n",
-                    __FUNCTION__,
-                    vsl_frame_serial(frame),
-                    socket);
-            return 0;
         }
     }
-    // The socket's locked frame list was full
+
     return -1;
 }
 
@@ -671,10 +671,11 @@ service_client_trylock(VSLHost*                        host,
             vsl_frame_serial(host->frames[i]) == control->serial) {
             frameidx = i;
 
-            if (add_frame_to_socket(sock, host, host->frames[i])) {
+            int added = add_frame_to_socket(sock, host, host->frames[i]);
+            if (added < 0) {
                 event->error = VSL_FRAME_TOO_MANY_FRAMES_LOCKED;
             } else if (host->frames[i]->info.locked >= 0) {
-                host->frames[i]->info.locked++;
+                if (added == 0) { host->frames[i]->info.locked++; }
                 event->info.locked = 1;
             }
 #ifndef NDEBUG
@@ -778,6 +779,8 @@ service_client(VSLHost* host, int sock)
     default:
         event.error = VSL_FRAME_ERROR_INVALID_CONTROL;
     }
+
+    reply_set_request(&event, &control);
 
     ssize_t ret = send(sock, &event, sizeof(event), 0);
     if (ret == -1) {

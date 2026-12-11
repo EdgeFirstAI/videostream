@@ -1,3 +1,4 @@
+import ctypes
 import errno
 import gc
 import os
@@ -294,3 +295,485 @@ def test_timed_out_waits_start_no_threads(tmp_path):
     before, peak, after = map(int, line.split()[1:])
     assert peak == before
     assert after == before
+
+
+def _trylock(frame):
+    """Returns (return value, errno) of vsl_frame_trylock on frame."""
+    ret = lib.vsl_frame_trylock(frame._ptr)
+    return ret, ctypes.get_errno()
+
+
+def _unlock(frame):
+    """Returns (return value, errno) of vsl_frame_unlock on frame."""
+    ret = lib.vsl_frame_unlock(frame._ptr)
+    return ret, ctypes.get_errno()
+
+
+def _serial(frame):
+    return lib.vsl_frame_serial(frame._ptr)
+
+
+def _release(frame):
+    lib.vsl_frame_release(frame._ptr)
+    frame._ptr = None
+
+
+def _call(fn, *args, timeout=3.0, keep=None):
+    """Runs fn on a daemon thread and returns its result.  Fails the test when
+    fn does not return within timeout, keeping keep referenced."""
+    t, outcome = _call_in_thread(fn, *args)
+    t.join(timeout)
+    if t.is_alive():
+        _unreleasable.append(keep)
+        pytest.fail('%s did not return' % getattr(fn, '__name__', fn))
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome.get('result')
+
+
+class _Servicer:
+    """Services the host's clients on a thread while in a with block."""
+
+    def __init__(self, host):
+        self.host = host
+        self.stop = threading.Event()
+        self.error = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                self.host.poll(0.01)
+                self.host.process()
+        except Exception as err:
+            self.error = err
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join(2.0)
+        if self.error and not exc[0]:
+            raise self.error
+
+
+def _post(h, expires=0):
+    f = Frame(16, 16, fourcc='RGB3')
+    f.alloc()
+    h.post(f, expires=expires)
+
+
+def _expires_in(seconds):
+    return lib.vsl_timestamp() + int(seconds * 1e9)
+
+
+def _wait_past(deadline_ns, margin=0.1):
+    while lib.vsl_timestamp() < deadline_ns:
+        time.sleep(0.01)
+    time.sleep(margin)
+
+
+def _fd_count():
+    return len(os.listdir('/proc/self/fd'))
+
+
+def test_trylock_reports_expired_frame(tmp_path):
+    """
+    vsl_frame_trylock on a frame the host has already expired fails with
+    ESTALE.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 2.0)
+
+    expires = _expires_in(1.0)
+    _post(h, expires=expires)
+    frame = c.frame_wait()
+    _wait_past(expires)
+    h.process()
+
+    with _Servicer(h):
+        assert _call(_trylock, frame, keep=c) == (-1, errno.ESTALE)
+
+
+def test_trylock_waits_for_reply(tmp_path):
+    """
+    vsl_frame_trylock fails with ETIMEDOUT when the host does not reply within
+    the client timeout.  A later trylock and unlock on the same frame succeed
+    once the host replies.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 0.1)
+
+    _post(h)
+    frame = c.frame_wait()
+
+    start = time.monotonic()
+    assert _call(_trylock, frame, keep=c) == (-1, errno.ETIMEDOUT)
+    assert time.monotonic() - start >= 0.09
+
+    lib.vsl_client_set_timeout(c._ptr, 2.0)
+    with _Servicer(h):
+        assert _call(_trylock, frame, keep=c)[0] == 0
+        assert _call(_unlock, frame, keep=c)[0] == 0
+
+
+def test_frames_received_during_trylock_are_kept(tmp_path):
+    """
+    A frame the host sends while vsl_frame_trylock waits for its reply is
+    returned by the next frame_wait.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 1.0)
+
+    _post(h)
+    first = c.frame_wait()
+    _post(h)
+
+    with _Servicer(h):
+        assert _call(_trylock, first, keep=c)[0] == 0
+        lib.vsl_client_set_timeout(c._ptr, 0.2)
+        second = _call(c.frame_wait, keep=c)
+        assert _serial(second) == _serial(first) + 1
+        assert _call(_unlock, first, keep=c)[0] == 0
+
+
+@linux_only
+def test_frames_beyond_queue_during_trylock(tmp_path):
+    """
+    When more frames arrive during vsl_frame_trylock than the client keeps,
+    the following frame_wait calls return the newest frames in order and the
+    dropped frames' descriptors are closed.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 2.0)
+
+    _post(h)
+    first = c.frame_wait()
+    base = _serial(first)
+    gc.collect()
+    fds = _fd_count()
+
+    expires = _expires_in(1.0)
+    for _ in range(12):
+        _post(h, expires=expires)
+
+    with _Servicer(h):
+        assert _call(_trylock, first, keep=c)[0] == 0
+
+    lib.vsl_client_set_timeout(c._ptr, 0.2)
+    serials = []
+    while True:
+        try:
+            f = c.frame_wait()
+        except RuntimeError:
+            break
+        serials.append(_serial(f))
+        _release(f)
+
+    assert serials, 'no frame kept'
+    assert serials == sorted(set(serials))
+    assert serials[-1] == base + 12
+    assert len(serials) < 12
+
+    _wait_past(expires)
+    h.process()
+    gc.collect()
+    assert _fd_count() == fds
+
+
+def test_disconnect_cancels_trylock(tmp_path):
+    """
+    A disconnect from another thread ends a vsl_frame_trylock waiting for the
+    host's reply with ECANCELED.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 5.0)
+
+    _post(h)
+    frame = c.frame_wait()
+
+    locker, outcome = _call_in_thread(_trylock, frame)
+    time.sleep(0.1)
+    start = time.monotonic()
+    _call(c.disconnect, keep=c)
+    locker.join(2.0)
+    if locker.is_alive():
+        _unreleasable.append(c)
+    assert not locker.is_alive(), 'trylock did not return'
+    assert time.monotonic() - start < 1.0
+    assert outcome.get('result') == (-1, errno.ECANCELED)
+
+
+def test_disconnect_cancels_unlock(tmp_path):
+    """
+    A disconnect from another thread ends a vsl_frame_unlock waiting for the
+    host's reply with ECANCELED.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 5.0)
+
+    _post(h)
+    frame = c.frame_wait()
+    with _Servicer(h):
+        assert _call(_trylock, frame, keep=c)[0] == 0
+
+    unlocker, outcome = _call_in_thread(_unlock, frame)
+    time.sleep(0.1)
+    start = time.monotonic()
+    _call(c.disconnect, keep=c)
+    unlocker.join(2.0)
+    if unlocker.is_alive():
+        _unreleasable.append(c)
+    assert not unlocker.is_alive(), 'unlock did not return'
+    assert time.monotonic() - start < 1.0
+    assert outcome.get('result') == (-1, errno.ECANCELED)
+
+
+def test_wait_ignores_late_reply(tmp_path):
+    """
+    A reply to a vsl_frame_trylock that timed out does not make a later
+    frame_wait fail.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 2.0)
+
+    expires = _expires_in(1.0)
+    _post(h, expires=expires)
+    frame = c.frame_wait()
+    _wait_past(expires)
+    h.process()
+
+    lib.vsl_client_set_timeout(c._ptr, 0.1)
+    assert _call(_trylock, frame, keep=c) == (-1, errno.ETIMEDOUT)
+    h.process()
+    _post(h)
+
+    lib.vsl_client_set_timeout(c._ptr, 1.0)
+    assert _call(c.frame_wait, keep=c) is not None
+
+
+def test_late_unlock_reply_is_not_taken_for_next_reply(tmp_path):
+    """
+    After vsl_frame_unlock times out, the host's late reply to it is not
+    taken as the reply to the next vsl_frame_trylock, and the client stays
+    connected.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 2.0)
+
+    expires = _expires_in(1.0)
+    _post(h, expires=expires)
+    _post(h)
+    short = c.frame_wait()
+    kept = c.frame_wait()
+
+    with _Servicer(h):
+        assert _call(_trylock, kept, keep=c)[0] == 0
+
+    lib.vsl_client_set_timeout(c._ptr, 0.1)
+    assert _call(_unlock, kept, keep=c) == (-1, errno.ETIMEDOUT)
+
+    _wait_past(expires)
+    h.process()
+
+    lib.vsl_client_set_timeout(c._ptr, 2.0)
+    with _Servicer(h):
+        assert _call(_trylock, short, keep=c) == (-1, errno.ESTALE)
+        assert h.clients_count == 1
+
+
+def test_late_grant_for_released_frame_is_unlocked(tmp_path):
+    """
+    When the host grants a vsl_frame_trylock that timed out after the client
+    has released the frame, the client unlocks it so the host can expire it.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c1 = Client(h.path)
+    c2 = Client(h.path)
+    h.process()
+    h.process()
+    assert h.clients_count == 2
+
+    expires = _expires_in(1.0)
+    _post(h, expires=expires)
+    f1 = c1.frame_wait()
+    f2 = c2.frame_wait()
+
+    lib.vsl_client_set_timeout(c1._ptr, 2.0)
+    with _Servicer(h):
+        assert _call(_trylock, f1, keep=c1)[0] == 0
+        assert _call(_unlock, f1, keep=c1)[0] == 0
+
+    lib.vsl_client_set_timeout(c1._ptr, 0.1)
+    assert _call(_trylock, f1, keep=c1) == (-1, errno.ETIMEDOUT)
+    _call(_release, f1, keep=c1)
+    h.process()
+
+    _post(h)
+    lib.vsl_client_set_timeout(c1._ptr, 2.0)
+    lib.vsl_client_set_timeout(c2._ptr, 2.0)
+    with _Servicer(h):
+        assert _call(c1.frame_wait, keep=c1) is not None
+        _wait_past(expires)
+        assert _call(_trylock, f2, keep=c2) == (-1, errno.ESTALE)
+
+
+def test_repeated_trylock_takes_one_lock(tmp_path):
+    """
+    A second vsl_frame_trylock on a frame the client holds takes no second
+    lock: one vsl_frame_unlock lets the host expire the frame.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c1 = Client(h.path)
+    c2 = Client(h.path)
+    h.process()
+    h.process()
+    lib.vsl_client_set_timeout(c1._ptr, 2.0)
+    lib.vsl_client_set_timeout(c2._ptr, 2.0)
+
+    expires = _expires_in(1.0)
+    _post(h, expires=expires)
+    f1 = c1.frame_wait()
+    f2 = c2.frame_wait()
+
+    with _Servicer(h):
+        assert _call(_trylock, f1, keep=c1)[0] == 0
+        assert _call(_trylock, f1, keep=c1)[0] == 0
+        assert _call(_unlock, f1, keep=c1)[0] == 0
+        _wait_past(expires)
+        assert _call(_trylock, f2, keep=c2) == (-1, errno.ESTALE)
+
+
+def test_release_of_locked_frame_unlocks_it(tmp_path):
+    """
+    Releasing a frame the client locked unlocks it on the host.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c1 = Client(h.path)
+    c2 = Client(h.path)
+    h.process()
+    h.process()
+    lib.vsl_client_set_timeout(c1._ptr, 2.0)
+    lib.vsl_client_set_timeout(c2._ptr, 2.0)
+
+    expires = _expires_in(1.0)
+    _post(h, expires=expires)
+    f1 = c1.frame_wait()
+    f2 = c2.frame_wait()
+
+    with _Servicer(h):
+        assert _call(_trylock, f1, keep=c1)[0] == 0
+        _call(_release, f1, keep=c1)
+        _wait_past(expires)
+        assert _call(_trylock, f2, keep=c2) == (-1, errno.ESTALE)
+
+
+def test_release_of_unlocked_frame_does_not_wait_for_host(tmp_path):
+    """
+    Releasing a client frame that is not locked returns without waiting for
+    the host, and the client keeps receiving frames.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path)
+    h.process()
+    lib.vsl_client_set_timeout(c._ptr, 5.0)
+
+    _post(h)
+    f = c.frame_wait()
+
+    start = time.monotonic()
+    _call(_release, f, timeout=6.0, keep=c)
+    assert time.monotonic() - start < 1.0
+
+    h.process()
+    _post(h)
+    lib.vsl_client_set_timeout(c._ptr, 1.0)
+    assert _call(c.frame_wait, keep=c) is not None
+    assert h.clients_count == 1
+
+
+@linux_only
+def test_frame_release_after_client_release(tmp_path):
+    """
+    Releasing a frame after its client has been released does not touch freed
+    client memory.
+    """
+    script = textwrap.dedent("""
+        import gc, sys, threading
+        from videostream import Client, Host, Frame
+        from videostream.library import lib
+        h = Host(sys.argv[1])
+        c = Client(h.path)
+        h.process()
+        f = Frame(16, 16, fourcc='RGB3')
+        f.alloc()
+        h.post(f)
+        frame = c.frame_wait()
+        stop = threading.Event()
+        def service():
+            while not stop.is_set():
+                h.poll(0.01)
+                h.process()
+        t = threading.Thread(target=service)
+        t.start()
+        assert lib.vsl_frame_trylock(frame._ptr) == 0
+        stop.set()
+        t.join()
+        del c
+        gc.collect()
+        junk = [bytearray(4096) for _ in range(256)]
+        del frame
+        gc.collect()
+        print('released', flush=True)
+    """)
+    env = dict(os.environ, MALLOC_PERTURB_='165')
+    result = subprocess.run([sys.executable, '-c', script,
+                             str(tmp_path / 'host.vsl')],
+                            capture_output=True, text=True, timeout=30,
+                            env=env)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert 'released' in result.stdout
+    assert 'pthread_mutex_lock' not in result.stderr, result.stderr[-2000:]
+
+
+def test_wait_with_reconnect_times_out_while_host_down(tmp_path):
+    """
+    With reconnect on and the host gone, frame_wait fails with ETIMEDOUT after
+    the client timeout and backs off between connection attempts.
+    """
+    h = Host(tmp_path / 'host.vsl')
+    c = Client(h.path, reconnect=True)
+    h.process()
+    del h
+    gc.collect()
+    lib.vsl_client_set_timeout(c._ptr, 0.3)
+
+    cpu = time.process_time()
+    start = time.monotonic()
+    waiter, outcome = _call_in_thread(c.frame_wait)
+    waiter.join(3.0)
+    if waiter.is_alive():
+        _unreleasable.append(c)
+    assert not waiter.is_alive(), 'frame_wait did not return'
+    elapsed = time.monotonic() - start
+    assert 0.25 <= elapsed < 2.0
+    assert time.process_time() - cpu < 0.2
+    _assert_errno(outcome.get('error'), errno.ETIMEDOUT)
