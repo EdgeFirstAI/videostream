@@ -194,8 +194,8 @@ GStreamer buffers.
      - UNIX socket path to connect to host. Must match vslsink path.
    * - ``timeout``
      - Float (seconds)
-     - ``0.0``
-     - Socket timeout in seconds. 0 = infinite wait.
+     - ``1.0``
+     - Seconds to wait for data from the host before a receive times out. 0 uses the library default of 1 second.
    * - ``dts``
      - Boolean
      - ``FALSE``

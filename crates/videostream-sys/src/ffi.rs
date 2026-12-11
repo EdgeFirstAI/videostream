@@ -1136,7 +1136,7 @@ impl VideoStreamLibrary {
             .as_ref()
             .expect("Expected function, got error."))(client)
     }
-    #[doc = " Disconnects from the VSLHost and stops all reconnection attempts.\n\n Thread-safe disconnect operation. Should be called before\n vsl_client_release() when shutting down a client session from a different\n thread.\n\n @param client The client to disconnect\n @since 1.1\n @memberof VSLClient"]
+    #[doc = " Disconnects from the VSLHost and stops all reconnection attempts.\n\n Thread-safe disconnect operation. Should be called before\n vsl_client_release() when shutting down a client session from a different\n thread. A vsl_frame_wait() or vsl_frame_trylock() in progress on another\n thread returns promptly with errno set to ECANCELED; disconnect returns\n once that call has released the client. A vsl_frame_unlock() in progress\n completes first and takes at most one second. A later vsl_frame_wait()\n connects again once and fails with ECONNREFUSED if the host is\n unreachable.\n\n @param client The client to disconnect\n @since 1.1\n @memberof VSLClient"]
     pub unsafe fn vsl_client_disconnect(&self, client: *mut VSLClient) {
         (self
             .vsl_client_disconnect
@@ -1160,7 +1160,7 @@ impl VideoStreamLibrary {
             .as_ref()
             .expect("Expected function, got error."))(client)
     }
-    #[doc = " Sets the socket timeout for this client.\n\n Configures how long socket operations wait before timing out. Affects\n recv() calls when waiting for frames from the host.\n\n @param client The client instance\n @param timeout Timeout in seconds (e.g., 1.0 for 1 second)\n @since 1.0\n @memberof VSLClient"]
+    #[doc = " Sets how long vsl_frame_wait() waits for the next message from the host.\n\n If no message arrives in time, vsl_frame_wait() returns NULL with errno\n set to ETIMEDOUT and the client stays connected. The limit applies to each\n wait for a message, not to the whole call: messages that vsl_frame_wait()\n skips restart it. A new value applies to waits that start after this call.\n Thread-safe.\n\n @param client The client instance\n @param timeout Timeout in seconds, rounded up to whole milliseconds. 0\n                checks for a pending message without blocking. Negative or\n                NaN selects the default of 1 second.\n @since 1.0\n @memberof VSLClient"]
     pub unsafe fn vsl_client_set_timeout(&self, client: *mut VSLClient, timeout: f32) {
         (self
             .vsl_client_set_timeout
@@ -1285,7 +1285,7 @@ impl VideoStreamLibrary {
             .as_ref()
             .expect("Expected function, got error."))(frame, userptr)
     }
-    #[doc = " Waits for a frame to arrive and returns a new frame object.\n\n Blocks until the host broadcasts a new frame. Frames with timestamp less\n than 'until' are ignored (useful for skipping old frames after a pause).\n\n Caller must lock the frame (vsl_frame_trylock) before accessing data,\n then unlock and release when done.\n\n @param client The client instance\n @param until Minimum timestamp in nanoseconds (0 to accept next frame)\n @return Pointer to VSLFrame object, or NULL on error (sets errno)\n @since 1.0\n @memberof VSLFrame"]
+    #[doc = " Waits for a frame to arrive and returns a new frame object.\n\n Blocks until the host broadcasts a new frame. Frames with timestamp less\n than 'until' are ignored (useful for skipping old frames after a pause),\n as are frames that have already expired.\n\n Caller must lock the frame (vsl_frame_trylock) before accessing data,\n then unlock and release when done.\n\n @param client The client instance\n @param until Minimum timestamp in nanoseconds (0 to accept next frame)\n @return Pointer to VSLFrame object, or NULL on error with errno set to:\n         - ETIMEDOUT: no message arrived from the host within the client\n           timeout (see vsl_client_set_timeout()); the connection stays\n           open and the client remains usable\n         - ECANCELED: vsl_client_disconnect() was called during the wait\n         - ECONNREFUSED: the host could not be reached and reconnection is\n           disabled\n         - ECONNRESET: the host closed the connection and reconnection is\n           disabled\n         - ESTALE, EBADMSG or ENOLCK: the host reported a frame error\n         - EINVAL: @p client is NULL\n @since 1.0\n @memberof VSLFrame"]
     pub unsafe fn vsl_frame_wait(&self, client: *mut VSLClient, until: i64) -> *mut VSLFrame {
         (self
             .vsl_frame_wait

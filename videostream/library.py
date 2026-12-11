@@ -72,27 +72,28 @@ def load_library(libname: Optional[str] = None) -> CDLL:
     if libname is not None:
         if isdir(libname) and libname.endswith('.framework'):
             return CDLL(
-                join(libname, 'Versions', 'Current', 'VideoStream'))
+                join(libname, 'Versions', 'Current', 'VideoStream'),
+                use_errno=True)
         else:
-            return CDLL(libname)
+            return CDLL(libname, use_errno=True)
     else:
         try:
-            return CDLL('VideoStream.dll')
+            return CDLL('VideoStream.dll', use_errno=True)
         except OSError:
             pass
 
         try:
-            return CDLL('./VideoStream.dll')
+            return CDLL('./VideoStream.dll', use_errno=True)
         except OSError:
             pass
 
         try:
-            return CDLL('libvideostream.so')
+            return CDLL('libvideostream.so', use_errno=True)
         except OSError:
             pass
 
         try:
-            return CDLL('libvideostream.dylib')
+            return CDLL('libvideostream.dylib', use_errno=True)
         except OSError:
             pass
 

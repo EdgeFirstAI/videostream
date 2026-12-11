@@ -121,10 +121,12 @@ impl Client {
         Ok(Client { ptr })
     }
 
-    /// Disconnects from the host.
+    /// Disconnects from the host and disables reconnection.
     ///
-    /// Closes the connection to the host server. If `Reconnect::Yes` was specified,
-    /// the client will attempt to reconnect on the next frame request.
+    /// Safe to call from any thread. A [`Client::get_frame`] in progress on
+    /// another thread returns promptly with an [`Error::Io`] whose
+    /// `raw_os_error()` is `ECANCELED`. A later [`Client::get_frame`] connects
+    /// again once and fails if the host is unreachable.
     ///
     /// # Errors
     ///
@@ -210,13 +212,18 @@ impl Client {
         }
     }
 
-    /// Sets the timeout for frame reception.
+    /// Sets how long [`Client::get_frame`] waits for the next message from the host.
     ///
-    /// Controls how long [`Client::get_frame`] will wait for a frame before timing out.
+    /// If no message arrives in time, [`Client::get_frame`] fails with an
+    /// [`Error::Io`] of kind [`io::ErrorKind::TimedOut`] and the client stays
+    /// connected. The limit applies to each wait for a message, not to the whole
+    /// call: messages that [`Client::get_frame`] skips restart it.
     ///
     /// # Arguments
     ///
-    /// * `timeout` - Timeout in seconds (fractional values allowed)
+    /// * `timeout` - Timeout in seconds, rounded up to whole milliseconds. `0.0`
+    ///   checks for a pending message without blocking; negative or NaN selects
+    ///   the default of 1 second.
     ///
     /// # Errors
     ///
@@ -238,12 +245,12 @@ impl Client {
 
     /// Waits for and receives the next frame from the host.
     ///
-    /// Blocks until a frame is available or the timeout expires. The `until` parameter
-    /// specifies an absolute deadline using the monotonic clock.
+    /// Blocks until the host sends a frame with a timestamp of at least `until`.
+    /// Earlier frames and frames that have already expired are skipped.
     ///
     /// # Arguments
     ///
-    /// * `until` - Absolute deadline timestamp in nanoseconds (0 = wait indefinitely)
+    /// * `until` - Minimum frame timestamp in nanoseconds (0 = accept the next frame)
     ///
     /// # Returns
     ///
@@ -251,7 +258,13 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the operation fails or times out.
+    /// Returns [`Error::Io`] carrying the OS error:
+    /// - `ETIMEDOUT` ([`io::ErrorKind::TimedOut`]): no message within the client
+    ///   timeout (see [`Client::set_timeout`]); the client stays connected.
+    /// - `ECANCELED`: [`Client::disconnect`] was called during the wait.
+    /// - `ECONNREFUSED` or `ECONNRESET`: the host is unreachable or closed the
+    ///   connection, and reconnection is disabled.
+    /// - `ESTALE`, `EBADMSG` or `ENOLCK`: the host reported a frame error.
     ///
     /// # Example
     ///
@@ -261,7 +274,7 @@ impl Client {
     ///
     /// let client = Client::new("/tmp/video.sock", Reconnect::Yes)?;
     ///
-    /// // Wait indefinitely
+    /// // Accept the next frame
     /// let frame = client.get_frame(0)?;
     /// println!("Received frame: {}x{}", frame.width()?, frame.height()?);
     /// # Ok::<(), videostream::Error>(())

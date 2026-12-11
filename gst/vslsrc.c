@@ -539,7 +539,8 @@ vsl_src_class_init(VslSrcClass* klass)
     properties[PROP_TIMEOUT] =
         g_param_spec_float("timeout",
                            "Socket Timeout",
-                           "Client socket timeout value (secs)",
+                           "Seconds to wait for data from the host before a "
+                           "receive times out",
                            0.0F,
                            // Ballparked max value of one day
                            86400.0F,

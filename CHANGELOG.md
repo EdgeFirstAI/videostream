@@ -18,10 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`CameraReader::color_encoding()` and `CameraReader::color_range()` resolve V4L2 `DEFAULT`** (Rust), following the kernel's `V4L2_MAP_YCBCR_ENC_DEFAULT` / `V4L2_MAP_QUANTIZATION_DEFAULT` rules as the EdgeFirst HAL does. The encoding follows the colorspace. The range is `full` for RGB, Bayer and HSV pixel formats whatever the colorspace, and follows the colorspace for YUV formats (`full` for `V4L2_COLORSPACE_JPEG`, `limited` for the other recognised colorspaces). A YUV `V4L2_COLORSPACE_JPEG` stream now reports `bt601` / `full` and an RGB stream reports `full` instead of `None`. The C accessors still return the raw V4L2 values. ([EDGEAI-2199])
 - The Rust colorimetry enums are documented as a mirror of `edgefirst_tensor::colorimetry`, and a test compares both for every V4L2 colorspace, xfer_func, ycbcr_enc and quantization combination of a YUV format, and checks RGB formats against the kernel rule. ([EDGEAI-2199])
+- **A `vsl_frame_wait` that times out keeps its connection** (`lib/client.c`) and the frame locks the client holds. ([TOP2-948])
+- **`vsl_client_disconnect` takes the client lock and cancels calls in progress** (`lib/client.c`). A `vsl_frame_wait` or `vsl_frame_trylock` running on another thread returns with `ECANCELED`. A later `vsl_frame_wait` connects again. ([TOP2-948])
+- **The client no longer creates timers or threads** (`lib/client.c`). The receive timeout is enforced by `poll()` alone. ([TOP2-948])
+- **Client timeout, disconnect and frame-wait documentation** (`include/videostream.h`, Rust, Python, `doc/gstreamer.rst`) lists the errors each call returns, describes `until` as a minimum frame timestamp, and gives the `vslsrc` `timeout` default as 1 s. ([TOP2-948])
 
 ### Fixed
 
-- **Clients no longer leak socket pairs after short timeouts** (`lib/client.c`). The client watchdog's timer handler closed `client->sock` from its own `SIGEV_THREAD` thread without taking the client lock, racing the reconnects in `vsl_frame_wait`, `vsl_frame_trylock` and `vsl_frame_unlock`. Each lost race left a connection open on both the client and the host, or closed a descriptor number another thread had just reused (`Bad file descriptor`). Since 2.5.3 armed the watchdog for sub-second timeouts, a client with `vsl_client_set_timeout(0.1)` leaked 4 to 17 connections an hour on i.MX 8M Plus and hit its 1024 descriptor limit after 2.5 to 6 days. The handler no longer closes the socket; `poll()` in `wait_for_socket_data` already bounds the receive. A timed-out `vsl_frame_wait` now keeps its connection. ([TOP2-948])
+- **Clients no longer leak socket pairs** (`lib/client.c`). The client watchdog, which closed the socket from a timer thread without the client lock, is removed. ([TOP2-948])
+- **`vsl_client_disconnect` no longer races other calls on the client** (`lib/client.c`); a `vsl_frame_wait` interrupted by it no longer reconnects. ([TOP2-948])
+- **`vsl_frame_wait` releases the client lock when it cannot connect with reconnection disabled** (`lib/client.c`) and fails with `ECONNREFUSED`. ([TOP2-948])
+- **`vsl_frame_wait` reports `ECONNRESET` when the host closes the connection with reconnection disabled** (`lib/client.c`), instead of returning with `errno` 0. ([TOP2-948])
+- **Reconnecting no longer blocks while holding the client lock** (`lib/client.c`). Client sockets connect without blocking; a full host listen backlog fails the attempt. ([TOP2-948])
+- **`vsl_client_set_timeout` accepts any value** (`lib/client.c`). The timeout is rounded up to whole milliseconds and clamped, NaN selects the default, `NULL` sets `EINVAL`, and it is safe to call while another thread waits. ([TOP2-948])
+- **Python error messages carry the library's `errno`** (`videostream/library.py`) instead of `Success`. ([TOP2-948])
 
 [EDGEAI-2199]: https://au-zone.atlassian.net/browse/EDGEAI-2199
 [TOP2-948]: https://au-zone.atlassian.net/browse/TOP2-948

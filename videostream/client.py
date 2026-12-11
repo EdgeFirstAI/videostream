@@ -57,9 +57,28 @@ class Client:
         return p.decode('utf-8')
 
     def disconnect(self):
+        """
+        Closes the connection to the host and disables reconnection.  Safe to
+        call from any thread.  A frame_wait or frame lock in progress on
+        another thread raises promptly with errno ECANCELED.  A later
+        frame_wait connects again once and raises if the host is unreachable.
+        """
         lib.vsl_client_disconnect(self._ptr)
 
     def frame_wait(self, until: int = 0) -> Frame:
+        """
+        Waits for the next frame from the host with a timestamp of at least
+        ``until`` nanoseconds (0 accepts any frame).  Expired frames are
+        skipped.
+
+        Raises:
+            RuntimeError: no frame was received.  The message carries the
+                errno text: ETIMEDOUT when no data arrived within the client
+                timeout (the connection stays open), ECANCELED when
+                disconnect was called during the wait, ECONNREFUSED or
+                ECONNRESET when the host is unreachable or closed the
+                connection and reconnection is disabled.
+        """
         frame_ptr = lib.vsl_frame_wait(self._ptr, until)
         if frame_ptr is None:
             raise RuntimeError('Failed receive frame: %s' % errmsg())

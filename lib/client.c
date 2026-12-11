@@ -6,8 +6,9 @@
 #include "videostream.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
-#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,12 +29,6 @@
 #define INITIAL_BUFF_SIZE 1000
 #define SOCKET_ERROR -1
 
-// Safe shutdown that guards against invalid file descriptors (fixes S5488)
-#define SAFE_SHUTDOWN(fd, how)                \
-    do {                                      \
-        if ((fd) >= 0) { shutdown(fd, how); } \
-    } while (0)
-
 // Timing instrumentation
 static inline int64_t
 get_timestamp_us()
@@ -48,13 +43,13 @@ struct vsl_client {
     char*              path;
     SOCKET             sock;
     pthread_mutex_t    lock;
-    timer_t            timerid;
-    struct itimerspec  trigger;
     struct sockaddr_un sock_addr;
     socklen_t          sock_addrlen;
-    float              sock_timeout_secs;
+    atomic_int         sock_timeout_ms;
+    atomic_uint        disconnects;
+    atomic_uint        disconnecting;
+    int                wake[2];
     bool               reconnect;
-    bool               is_reconnecting;
 };
 
 static float  DEFAULT_SOCK_TO_SECS = 1.0F;
@@ -65,16 +60,48 @@ static size_t size_of_wait_stages_array =
 // Forward declarations
 static int
 get_socket(struct sockaddr_un addr, socklen_t addrlen);
-static void
-restart_timer(VSLClient* client);
 
-// Helper: Close and reset client socket
+// Converts seconds to whole milliseconds, rounding up and clamping to
+// INT_MAX. Negative and NaN select DEFAULT_SOCK_TO_SECS.
+static int
+timeout_to_ms(float secs)
+{
+    if (!(secs >= 0.0F)) { secs = DEFAULT_SOCK_TO_SECS; }
+
+    double ms = (double) secs * 1000.0;
+    if (ms >= (double) INT_MAX) { return INT_MAX; }
+
+    int whole = (int) ms;
+    return whole < ms ? whole + 1 : whole;
+}
+
+// True when vsl_client_disconnect() is in progress or has been called since
+// @p gen was read.
+static inline bool
+is_cancelled(VSLClient* client, unsigned int gen)
+{
+    return atomic_load(&client->disconnecting) != 0 ||
+           atomic_load(&client->disconnects) != gen;
+}
+
+// Empties the wake pipe.
+static void
+drain_wake(VSLClient* client)
+{
+    char buf[16];
+    while (read(client->wake[0], buf, sizeof(buf)) > 0) {}
+}
+
+// Closes client->sock and sets it to SOCKET_ERROR.
 static inline void
 close_client_socket(VSLClient* client)
 {
-    SAFE_SHUTDOWN(client->sock, SHUT_RDWR);
-    close(client->sock);
+    SOCKET fd    = client->sock;
     client->sock = SOCKET_ERROR;
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
 }
 
 // Helper: Attempt reconnection with exponential backoff
@@ -84,6 +111,7 @@ static inline bool
 try_reconnect(VSLClient* client, uint8_t* wait_stage)
 {
     if (!client->reconnect) {
+        errno = ECONNRESET;
         fprintf(stderr,
                 "%s connection closed: %s\n",
                 __FUNCTION__,
@@ -102,18 +130,20 @@ try_reconnect(VSLClient* client, uint8_t* wait_stage)
     return true;
 }
 
-// Helper: Wait for data on socket using poll()
-// Returns: 1 = data ready, 0 = timeout, -1 = error (sets errno)
+// Helper: Wait for data on the socket or a wake from vsl_client_disconnect()
+// Returns: 1 = data ready or woken, 0 = timeout, -1 = error (sets errno)
 static inline int
 wait_for_socket_data(VSLClient* client)
 {
-    struct pollfd pfd;
-    pfd.fd      = client->sock;
-    pfd.events  = POLLIN;
-    pfd.revents = 0;
+    struct pollfd pfd[2];
+    pfd[0].fd      = client->sock;
+    pfd[0].events  = POLLIN;
+    pfd[0].revents = 0;
+    pfd[1].fd      = client->wake[0];
+    pfd[1].events  = POLLIN;
+    pfd[1].revents = 0;
 
-    restart_timer(client);
-    int poll_ret = poll(&pfd, 1, client->sock_timeout_secs * 1000);
+    int poll_ret = poll(pfd, 2, atomic_load(&client->sock_timeout_ms));
 
     if (poll_ret == -1) {
         if (errno == EINTR) {
@@ -126,7 +156,9 @@ wait_for_socket_data(VSLClient* client)
         return 0;
     }
 
-    return 1; // Data ready
+    if (pfd[1].revents) { drain_wake(client); }
+
+    return 1;
 }
 
 // Helper: Handle recvmsg error with reconnection logic
@@ -142,7 +174,6 @@ handle_recv_error(VSLClient* client)
         } else if (poll_result == -1) {
             // Poll error
             if (!client->reconnect) { return false; }
-            client->is_reconnecting = true;
             close_client_socket(client);
         }
         // Data ready or interrupted - continue loop
@@ -155,7 +186,6 @@ handle_recv_error(VSLClient* client)
         return false;
     }
 
-    client->is_reconnecting = true;
     close_client_socket(client);
     return true;
 }
@@ -168,11 +198,11 @@ handle_connection_closed(VSLClient* client, uint8_t* wait_stage)
 #ifndef NDEBUG
     printf("%s client %d no message\n", __FUNCTION__, client->sock);
 #endif
-    int prev_sock           = client->sock;
-    client->is_reconnecting = true;
+    int prev_sock = client->sock;
     close_client_socket(client);
 
     if (!client->reconnect) {
+        errno = ECONNRESET;
         fprintf(stderr,
                 "%s client %d connection closed: %s\n",
                 __FUNCTION__,
@@ -232,83 +262,6 @@ vsl_frame_errno(enum vsl_frame_error err)
     return EINVAL;
 }
 
-static void
-timer_handler(union sigval sv)
-{
-    // Does nothing (TOP2-948). It used to close client->sock from this timer
-    // thread without client->lock, racing the reconnects in vsl_frame_wait(),
-    // vsl_frame_trylock() and vsl_frame_unlock() and leaking socket pairs.
-    // poll() in wait_for_socket_data() already bounds the receive.
-    (void) sv;
-}
-
-static void
-create_timer(VSLClient* client)
-{
-    timer_t           timerid;
-    struct sigevent   sev;
-    struct itimerspec trigger;
-
-    memset(&sev, 0, sizeof(struct sigevent));
-    memset(&trigger, 0, sizeof(struct itimerspec));
-
-    sev.sigev_notify          = SIGEV_THREAD;
-    sev.sigev_notify_function = &timer_handler;
-    sev.sigev_value.sival_ptr = client;
-
-    timer_create(CLOCK_REALTIME, &sev, &timerid);
-
-    trigger.it_value.tv_sec = (time_t) client->sock_timeout_secs;
-
-    int   integer_part = (int) client->sock_timeout_secs;
-    float decimal_part = client->sock_timeout_secs - integer_part;
-
-    // converting to nanosecs (1e9, not 10e9: tv_nsec must stay under a second
-    // or timer_settime rejects it with EINVAL and the watchdog never arms)
-    decimal_part *= 1e9;
-
-    trigger.it_value.tv_nsec = (uint64_t) decimal_part;
-
-    if (trigger.it_value.tv_nsec == 0 && trigger.it_value.tv_sec == 0) {
-        trigger.it_value.tv_sec = DEFAULT_SOCK_TO_SECS;
-    }
-
-    client->timerid = timerid;
-    client->trigger = trigger;
-
-    // Left disarmed: this watchdog bounds a receive, so it is armed on entry
-    // to vsl_frame_wait() and disarmed again on the way out.  Arming it here
-    // would let it fire while the caller is off holding a locked frame.
-}
-
-static void
-restart_timer(VSLClient* client)
-{
-    if (client->timerid) {
-        timer_settime(client->timerid, 0, &client->trigger, NULL);
-    }
-}
-
-// Disarm the watchdog. A caller which has returned from vsl_frame_wait() may
-// legitimately sit on a locked frame for as long as it likes — waiting on a
-// detection, a disk write — and must not have its socket torn out from under
-// it, because the host treats that close as a disconnect and drops the lock.
-static void
-stop_timer(VSLClient* client)
-{
-    if (client->timerid) {
-        struct itimerspec disarm;
-        memset(&disarm, 0, sizeof(disarm));
-        timer_settime(client->timerid, 0, &disarm, NULL);
-    }
-}
-
-static void
-delete_timer(VSLClient* client)
-{
-    if (client->timerid) { timer_delete(client->timerid); }
-}
-
 static int
 get_socket(struct sockaddr_un addr, socklen_t addrlen)
 {
@@ -322,8 +275,18 @@ get_socket(struct sockaddr_un addr, socklen_t addrlen)
         return -1;
     }
 
-    // Connect with blocking socket (connect() on non-blocking sockets
-    // requires special handling with poll/select)
+    if (socket_blocking(sock, 0)) {
+        fprintf(stderr,
+                "%s failed to set socket non-blocking: %s\n",
+                __FUNCTION__,
+                strerror(errno));
+        close(sock);
+        errno = ECONNREFUSED;
+        return -1;
+    }
+
+    // A non-blocking AF_UNIX connect() completes at once or fails with
+    // EAGAIN when the host's listen backlog is full.
     if (connect(sock, (struct sockaddr*) &addr, addrlen)) {
 #ifndef NDEBUG
         fprintf(stderr,
@@ -332,17 +295,6 @@ get_socket(struct sockaddr_un addr, socklen_t addrlen)
                 addr.sun_path,
                 strerror(errno));
 #endif
-        close(sock);
-        errno = ECONNREFUSED;
-        return -1;
-    }
-
-    // Set to non-blocking AFTER successful connection
-    if (socket_blocking(sock, 0)) {
-        fprintf(stderr,
-                "%s failed to set socket non-blocking: %s\n",
-                __FUNCTION__,
-                strerror(errno));
         close(sock);
         errno = ECONNREFUSED;
         return -1;
@@ -359,12 +311,30 @@ vsl_client_disconnect(VSLClient* client)
         return;
     }
 
+    atomic_fetch_add(&client->disconnecting, 1);
+    atomic_fetch_add(&client->disconnects, 1);
+    ssize_t woken = write(client->wake[1], "", 1);
+    (void) woken;
+
+    int err = pthread_mutex_lock(&client->lock);
+    if (err) {
+        atomic_fetch_sub(&client->disconnecting, 1);
+        fprintf(stderr,
+                "%s pthread_mutex_lock failed: %s\n",
+                __FUNCTION__,
+                strerror(err));
+        errno = err;
+        return;
+    }
+
 #ifndef NDEBUG
     printf("%s %p sock %d\n", __FUNCTION__, client, client->sock);
 #endif
 
     client->reconnect = false;
     close_client_socket(client);
+    pthread_mutex_unlock(&client->lock);
+    atomic_fetch_sub(&client->disconnecting, 1);
 }
 
 VSL_API VSLClient*
@@ -388,6 +358,18 @@ vsl_client_init(const char* path, void* userptr, bool reconnect)
         return NULL;
     }
 
+    client->wake[0] = -1;
+    client->wake[1] = -1;
+    if (pipe(client->wake) || socket_blocking(client->wake[0], 0) ||
+        socket_blocking(client->wake[1], 0)) {
+        int err = errno;
+        if (client->wake[0] >= 0) { close(client->wake[0]); }
+        if (client->wake[1] >= 0) { close(client->wake[1]); }
+        free(client);
+        errno = err;
+        return NULL;
+    }
+
     uint8_t current_wait_stage = 0;
     client->reconnect          = reconnect;
 
@@ -398,6 +380,8 @@ vsl_client_init(const char* path, void* userptr, bool reconnect)
             if (client->reconnect) {
                 usleep(wait_stages_ms[current_wait_stage] * 1000);
             } else {
+                close(client->wake[0]);
+                close(client->wake[1]);
                 free(client);
                 return NULL;
             }
@@ -406,15 +390,14 @@ vsl_client_init(const char* path, void* userptr, bool reconnect)
         }
     }
 
-    client->userptr           = userptr;
-    client->sock              = sock;
-    client->path              = strdup(path);
-    client->sock_addr         = addr;
-    client->sock_addrlen      = addrlen;
-    client->sock_timeout_secs = DEFAULT_SOCK_TO_SECS;
-    client->is_reconnecting   = false;
-
-    create_timer(client);
+    client->userptr      = userptr;
+    client->sock         = sock;
+    client->path         = strdup(path);
+    client->sock_addr    = addr;
+    client->sock_addrlen = addrlen;
+    atomic_init(&client->sock_timeout_ms, timeout_to_ms(DEFAULT_SOCK_TO_SECS));
+    atomic_init(&client->disconnects, 0);
+    atomic_init(&client->disconnecting, 0);
 
     pthread_mutexattr_t thread_attr;
     pthread_mutexattr_init(&thread_attr);
@@ -435,9 +418,9 @@ vsl_client_release(VSLClient* client)
 #endif
 
     free(client->path);
-    delete_timer(client);
-    SAFE_SHUTDOWN(client->sock, SHUT_RDWR);
-    close(client->sock);
+    close_client_socket(client);
+    close(client->wake[0]);
+    close(client->wake[1]);
     pthread_mutex_destroy(&client->lock);
     free(client);
 }
@@ -466,14 +449,12 @@ VSL_API
 void
 vsl_client_set_timeout(VSLClient* client, float timeout)
 {
-    if (timeout < 0) {
-        client->sock_timeout_secs = DEFAULT_SOCK_TO_SECS;
-    } else {
-        client->sock_timeout_secs = timeout;
+    if (!client) {
+        errno = EINVAL;
+        return;
     }
 
-    delete_timer(client);
-    create_timer(client);
+    atomic_store(&client->sock_timeout_ms, timeout_to_ms(timeout));
 }
 
 VSL_API
@@ -492,6 +473,8 @@ vsl_frame_wait(VSLClient* client, int64_t until)
         return NULL;
     }
 
+    unsigned int gen = atomic_load(&client->disconnects);
+
     int err = pthread_mutex_lock(&client->lock);
     if (err) {
         fprintf(stderr,
@@ -503,6 +486,12 @@ vsl_frame_wait(VSLClient* client, int64_t until)
     }
 
     while (1) {
+        if (is_cancelled(client, gen)) {
+            pthread_mutex_unlock(&client->lock);
+            errno = ECANCELED;
+            return NULL;
+        }
+
         memset(&msg, 0, sizeof(msg));
         memset(&iov, 0, sizeof(iov));
         memset(&aux, 0, sizeof(aux));
@@ -518,7 +507,10 @@ vsl_frame_wait(VSLClient* client, int64_t until)
         if (client->sock == SOCKET_ERROR) {
             sock = get_socket(client->sock_addr, client->sock_addrlen);
 
-            if (sock == -1 && !client->reconnect) { return NULL; }
+            if (sock == -1 && !client->reconnect) {
+                pthread_mutex_unlock(&client->lock);
+                return NULL;
+            }
 
             if (sock >= 0) { client->sock = sock; }
         }
@@ -527,11 +519,13 @@ vsl_frame_wait(VSLClient* client, int64_t until)
         bool    tried_to_reconnect = false;
 
         while (true) {
+            if (is_cancelled(client, gen)) {
+                pthread_mutex_unlock(&client->lock);
+                errno = ECANCELED;
+                return NULL;
+            }
 
             if (client->sock >= 0) {
-                // Restart watchdog timer before each operation
-                restart_timer(client);
-
                 // Call recvmsg() directly (non-blocking) to drain queue
                 int64_t before_recvmsg = get_timestamp_us();
                 errno                  = 0;
@@ -562,14 +556,13 @@ vsl_frame_wait(VSLClient* client, int64_t until)
 
             if (ret == -1) {
                 if (!handle_recv_error(client)) {
-                    stop_timer(client);
+                    if (is_cancelled(client, gen)) { errno = ECANCELED; }
                     pthread_mutex_unlock(&client->lock);
                     return NULL;
                 }
                 // Continue loop to retry
             } else if (ret == 0) {
                 if (!handle_connection_closed(client, &current_wait_stage)) {
-                    stop_timer(client);
                     pthread_mutex_unlock(&client->lock);
                     return NULL;
                 }
@@ -580,7 +573,6 @@ vsl_frame_wait(VSLClient* client, int64_t until)
                        __FUNCTION__,
                        client->sock);
 #endif
-                client->is_reconnecting = false;
                 break;
             }
         }
@@ -603,13 +595,10 @@ vsl_frame_wait(VSLClient* client, int64_t until)
                     "%s event error: %s\n",
                     __FUNCTION__,
                     vsl_frame_strerror(event.error));
-            stop_timer(client);
             pthread_mutex_unlock(&client->lock);
             errno = vsl_frame_errno(event.error);
             return NULL;
         }
-
-        restart_timer(client);
 
 #ifndef NDEBUG
         printf("%s client %d event serial: %ld timestamp: %ld expires: %ld\n",
@@ -678,7 +667,6 @@ vsl_frame_wait(VSLClient* client, int64_t until)
         fprintf(stderr,
                 "%s: ERROR: received fd 0 - stdin was closed somewhere!\n",
                 __FUNCTION__);
-        stop_timer(client);
         pthread_mutex_unlock(&client->lock);
         errno = EBADF;
         return NULL;
@@ -686,7 +674,6 @@ vsl_frame_wait(VSLClient* client, int64_t until)
 
     VSLFrame* frame = calloc(1, sizeof(VSLFrame));
     if (!frame) {
-        stop_timer(client);
         pthread_mutex_unlock(&client->lock);
         close_aux_handle_if_valid(aux.handle);
         return NULL;
@@ -699,9 +686,6 @@ vsl_frame_wait(VSLClient* client, int64_t until)
     frame->owns_handle = true;
     memcpy(&frame->info, &event.info, sizeof(struct vsl_frame_info));
 
-    stop_timer(client);
-    pthread_mutex_unlock(&client->lock);
-
 #ifndef NDEBUG
     printf("%s client %d returning frame %p parent %p %dx%d\n",
            __FUNCTION__,
@@ -711,6 +695,8 @@ vsl_frame_wait(VSLClient* client, int64_t until)
            vsl_frame_width(frame),
            vsl_frame_height(frame));
 #endif
+
+    pthread_mutex_unlock(&client->lock);
 
     return frame;
 }
@@ -735,6 +721,8 @@ vsl_frame_trylock(VSLFrame* frame)
         return -1;
     }
 
+    unsigned int gen = atomic_load(&client->disconnects);
+
     int err = pthread_mutex_lock(&client->lock);
     if (err) {
         fprintf(stderr,
@@ -752,6 +740,12 @@ vsl_frame_trylock(VSLFrame* frame)
     uint8_t current_wait_stage = 0;
 
     while (true) {
+        if (is_cancelled(client, gen)) {
+            pthread_mutex_unlock(&client->lock);
+            errno = ECANCELED;
+            return -1;
+        }
+
         if (client->sock >= 0) {
             ret = send(client->sock, &control, sizeof(control), 0);
         } else {
@@ -772,14 +766,12 @@ vsl_frame_trylock(VSLFrame* frame)
             close_client_socket(client);
             break;
         } else if (ret == 0) {
-            client->is_reconnecting = true;
             close_client_socket(client);
             if (!try_reconnect(client, &current_wait_stage)) {
                 pthread_mutex_unlock(&client->lock);
                 return -1;
             }
         } else {
-            client->is_reconnecting = false;
             break;
         }
     }
@@ -787,6 +779,12 @@ vsl_frame_trylock(VSLFrame* frame)
     current_wait_stage = 0;
 
     do {
+        if (is_cancelled(client, gen)) {
+            pthread_mutex_unlock(&client->lock);
+            errno = ECANCELED;
+            return -1;
+        }
+
         memset(&event, 0, sizeof(event));
 
         if (client->sock >= 0) {
@@ -817,7 +815,6 @@ vsl_frame_trylock(VSLFrame* frame)
             break;
 
         } else if (ret == 0) {
-            client->is_reconnecting = true;
             close_client_socket(client);
             if (!try_reconnect(client, &current_wait_stage)) {
                 pthread_mutex_unlock(&client->lock);
@@ -825,8 +822,6 @@ vsl_frame_trylock(VSLFrame* frame)
             }
         }
     } while (event.info.serial); // non-zero serial indicates a frame event.
-
-    client->is_reconnecting = false;
 
     if (event.error) {
         pthread_mutex_unlock(&client->lock);

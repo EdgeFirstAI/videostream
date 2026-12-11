@@ -730,7 +730,12 @@ vsl_client_release(VSLClient* client);
  *
  * Thread-safe disconnect operation. Should be called before
  * vsl_client_release() when shutting down a client session from a different
- * thread.
+ * thread. A vsl_frame_wait() or vsl_frame_trylock() in progress on another
+ * thread returns promptly with errno set to ECANCELED; disconnect returns
+ * once that call has released the client. A vsl_frame_unlock() in progress
+ * completes first and takes at most one second. A later vsl_frame_wait()
+ * connects again once and fails with ECONNREFUSED if the host is
+ * unreachable.
  *
  * @param client The client to disconnect
  * @since 1.1
@@ -768,17 +773,21 @@ const char*
 vsl_client_path(const VSLClient* client);
 
 /**
- * Sets the socket timeout for this client.
+ * Sets how long vsl_frame_wait() waits for the next message from the host.
  *
- * Configures how long socket operations wait before timing out. Affects
- * recv() calls when waiting for frames from the host.
+ * If no message arrives in time, vsl_frame_wait() returns NULL with errno
+ * set to ETIMEDOUT and the client stays connected. The limit applies to each
+ * wait for a message, not to the whole call: messages that vsl_frame_wait()
+ * skips restart it. A new value applies to waits that start after this call.
+ * Thread-safe.
  *
  * @param client The client instance
- * @param timeout Timeout in seconds (e.g., 1.0 for 1 second)
+ * @param timeout Timeout in seconds, rounded up to whole milliseconds. 0
+ *                checks for a pending message without blocking. Negative or
+ *                NaN selects the default of 1 second.
  * @since 1.0
  * @memberof VSLClient
  */
-
 VSL_AVAILABLE_SINCE_1_0
 VSL_API
 void
@@ -994,14 +1003,25 @@ vsl_frame_set_userptr(VSLFrame* frame, void* userptr);
  * Waits for a frame to arrive and returns a new frame object.
  *
  * Blocks until the host broadcasts a new frame. Frames with timestamp less
- * than 'until' are ignored (useful for skipping old frames after a pause).
+ * than 'until' are ignored (useful for skipping old frames after a pause),
+ * as are frames that have already expired.
  *
  * Caller must lock the frame (vsl_frame_trylock) before accessing data,
  * then unlock and release when done.
  *
  * @param client The client instance
  * @param until Minimum timestamp in nanoseconds (0 to accept next frame)
- * @return Pointer to VSLFrame object, or NULL on error (sets errno)
+ * @return Pointer to VSLFrame object, or NULL on error with errno set to:
+ *         - ETIMEDOUT: no message arrived from the host within the client
+ *           timeout (see vsl_client_set_timeout()); the connection stays
+ *           open and the client remains usable
+ *         - ECANCELED: vsl_client_disconnect() was called during the wait
+ *         - ECONNREFUSED: the host could not be reached and reconnection is
+ *           disabled
+ *         - ECONNRESET: the host closed the connection and reconnection is
+ *           disabled
+ *         - ESTALE, EBADMSG or ENOLCK: the host reported a frame error
+ *         - EINVAL: @p client is NULL
  * @since 1.0
  * @memberof VSLFrame
  */

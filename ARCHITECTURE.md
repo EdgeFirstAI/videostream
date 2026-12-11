@@ -90,7 +90,7 @@ graph TB
 ### Threading
 
 - **Host**: Main thread + task thread for client servicing
-- **Client**: Main thread + optional timeout watchdog
+- **Client**: Uses only the calling threads; receive timeouts use `poll()` on a non-blocking socket
 - All IPC operations are thread-safe with mutex protection
 
 ---
