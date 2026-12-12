@@ -337,9 +337,10 @@ send_unlock_now(VSLClient* client, int64_t serial)
 }
 
 // Removes the request at @p idx, whose reply is @p reply or was lost when
-// @p reply is NULL. A trylock that was granted, or whose reply was lost, marks
-// the frame locked when the client still has it and no unlock for it is
-// awaiting a reply; when the frame has been released it is unlocked.
+// @p reply is NULL. A granted trylock marks the frame locked when the client
+// still has it and no unlock for it is awaiting a reply; when the frame has
+// been released it is unlocked. A trylock whose reply was lost is unlocked
+// unless the client holds the frame locked.
 static void
 settle_request(VSLClient* client, int idx, const struct vsl_frame_event* reply)
 {
@@ -352,8 +353,12 @@ settle_request(VSLClient* client, int idx, const struct vsl_frame_event* reply)
 
     for (VSLFrame* frame = client->frames; frame; frame = frame->client_next) {
         if (vsl_frame_serial(frame) == req.serial) {
-            frame->client_locked = true;
-            return;
+            if (frame->client_locked) { return; }
+            if (reply) {
+                frame->client_locked = true;
+                return;
+            }
+            break;
         }
     }
 

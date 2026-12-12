@@ -2,6 +2,8 @@ import ctypes
 import errno
 import gc
 import os
+import socket
+import struct
 import subprocess
 import sys
 import textwrap
@@ -634,6 +636,83 @@ def test_late_grant_for_released_frame_is_unlocked(tmp_path):
         assert _call(c1.frame_wait, keep=c1) is not None
         _wait_past(expires)
         assert _call(_trylock, f2, keep=c2) == (-1, errno.ESTALE)
+
+
+_EVENT = struct.Struct('=i4x6qiIiiqQqi4x')
+_CONTROL = struct.Struct('=i4xq')
+_TRYLOCK, _UNLOCK = 0, 1
+_ERROR_EXPIRED, _ERROR_INVALID_CONTROL = 1, 2
+
+
+def _event(serial=0, error=0, locked=0, request=None):
+    pts, dts = (request[1], request[0] + 1) if request else (0, 0)
+    return _EVENT.pack(error, serial, serial, 0, pts, dts, 0, locked,
+                       0, 0, 0, 0, 0, 0, 0)
+
+
+@linux_only
+def test_retry_after_lost_trylock_reply_asks_host(tmp_path):
+    """
+    When the host drops its reply to a vsl_frame_trylock, the client unlocks
+    the frame once a later reply shows the reply was lost, and a retried
+    vsl_frame_trylock asks the host again.
+    """
+    path = str(tmp_path / 'host.vsl')
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(path)
+    listener.listen(1)
+    memfd = os.memfd_create('frame')
+    os.ftruncate(memfd, 64)
+    received = []
+    stop = threading.Event()
+
+    def host():
+        conn, _ = listener.accept()
+        with conn:
+            for serial in (1, 2):
+                socket.send_fds(conn, [_event(serial)], [memfd])
+            conn.settimeout(0.01)
+            dropped = False
+            while not stop.is_set():
+                try:
+                    data = conn.recv(_CONTROL.size)
+                except socket.timeout:
+                    continue
+                if not data:
+                    return
+                message, serial = _CONTROL.unpack(data)
+                received.append((message, serial))
+                if message == _TRYLOCK and serial == 1:
+                    if not dropped:
+                        dropped = True
+                        continue
+                    reply = _event(error=_ERROR_EXPIRED,
+                                   request=(message, serial))
+                elif message == _TRYLOCK:
+                    reply = _event(locked=1, request=(message, serial))
+                else:
+                    reply = _event(error=_ERROR_INVALID_CONTROL,
+                                   request=(message, serial))
+                conn.send(reply)
+
+    t = threading.Thread(target=host, daemon=True)
+    t.start()
+    try:
+        c = Client(path)
+        lib.vsl_client_set_timeout(c._ptr, 0.2)
+        f1 = _call(c.frame_wait, keep=c)
+        f2 = _call(c.frame_wait, keep=c)
+
+        assert _call(_trylock, f1, keep=c) == (-1, errno.ETIMEDOUT)
+        assert _call(_trylock, f2, keep=c)[0] == 0
+        assert _call(_trylock, f1, keep=c) == (-1, errno.ESTALE)
+        assert received == [(_TRYLOCK, 1), (_TRYLOCK, 2), (_UNLOCK, 1),
+                            (_TRYLOCK, 1)]
+    finally:
+        stop.set()
+        t.join(2.0)
+        listener.close()
+        os.close(memfd)
 
 
 def test_repeated_trylock_takes_one_lock(tmp_path):
