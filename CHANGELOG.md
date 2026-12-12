@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-12
+
+Minor release adding colorimetry to the Rust camera API, reworking the client's frame locking, reply handling and disconnect behaviour, and updating dependencies. The C ABI is unchanged.
+
 ### Added
 
 - **`colorimetry::Colorimetry` and `CameraReader::colorimetry()`** (Rust) — all four colorimetry axes of the negotiated format, derived from the V4L2 fields and the pixel format by `Colorimetry::from_v4l2(colorspace, xfer_func, ycbcr_enc, quantization, is_rgb_or_hsv)`. ([EDGEAI-2199])
