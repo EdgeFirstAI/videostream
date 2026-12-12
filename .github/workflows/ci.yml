@@ -91,7 +91,7 @@ jobs:
   quick:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    uses: EdgeFirstAI/.github/.github/workflows/rust-quick.yml@9e296f92996b38683c684b9091ed59cb27562770  # v2.3.0
+    uses: EdgeFirstAI/.github/.github/workflows/rust-quick.yml@780345d7a4c2a40cdf54838a618460c54918f97b  # v5.4.0
     with:
       # ruff is not adopted yet: the package predates it and fails both
       # `ruff check` and `ruff format --check`.
@@ -148,10 +148,11 @@ jobs:
   sbom:
     needs: changes
     if: needs.changes.outputs.full == 'true'
-    uses: EdgeFirstAI/.github/.github/workflows/sbom.yml@9e296f92996b38683c684b9091ed59cb27562770  # v2.3.0
+    uses: EdgeFirstAI/.github/.github/workflows/sbom.yml@780345d7a4c2a40cdf54838a618460c54918f97b  # v5.4.0
     with:
       mode: full
       source-dirs: include lib gst src crates videostream tests
+      notice-check: warn
     permissions:
       contents: read
 

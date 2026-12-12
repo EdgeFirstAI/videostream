@@ -44,6 +44,8 @@ Enumerations
 
 .. doxygenenum:: VSLEncoderProfile
 .. doxygenenum:: VSLDecoderRetCode
+.. doxygenenum:: VSLDecoderCodec
+.. doxygenenum:: VSLCodecBackend
 
 Version Constants
 -----------------
@@ -55,6 +57,12 @@ Version Constants
 .. doxygendefine:: VSL_VERSION_1_2
 .. doxygendefine:: VSL_VERSION_1_3
 .. doxygendefine:: VSL_VERSION_1_4
+.. doxygendefine:: VSL_VERSION_2_0
+.. doxygendefine:: VSL_VERSION_2_1
+.. doxygendefine:: VSL_VERSION_2_2
+.. doxygendefine:: VSL_VERSION_2_4
+.. doxygendefine:: VSL_VERSION_2_5
+.. doxygendefine:: VSL_VERSION_2_6
 
 Macros
 ------

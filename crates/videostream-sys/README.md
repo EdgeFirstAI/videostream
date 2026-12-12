@@ -12,7 +12,7 @@ Low-level FFI bindings for the [VideoStream Library](https://github.com/EdgeFirs
 
 - **Inter-process frame sharing** via DmaBuf and POSIX shared memory
 - **V4L2 camera capture** with zero-copy DmaBuf export
-- **Hardware H.264/H.265 encoding** using Hantro VPU (NXP i.MX8)
+- **Hardware H.264/H.265 encoding and decoding** using the Hantro VPU (i.MX 8M Plus) and Wave6 VPU (i.MX 95)
 - **GStreamer integration** for multi-process video pipelines
 
 This crate contains the low-level bindings. For safe, idiomatic Rust APIs, use the [`videostream`](https://crates.io/crates/videostream) crate instead.
@@ -21,17 +21,18 @@ This crate contains the low-level bindings. For safe, idiomatic Rust APIs, use t
 
 - **Linux**: x86_64, aarch64, armv7
 - **NXP i.MX8M Plus**: Full hardware acceleration support
+- **NXP i.MX 95**: V4L2 codec (Wave6 VPU) support
 - **Generic ARM/x64**: Software fallback modes available
 
 ## Requirements
 
 ### Runtime Dependencies
 
-The VideoStream C library must be installed on your system:
+The VideoStream C library (`libvideostream.so`) is loaded at runtime and must be installed on your system. Set the `VIDEOSTREAM_LIBRARY` environment variable to load it from a custom path.
 
 ```bash
 # Ubuntu/Debian
-sudo apt-get install libvideostream1
+sudo apt-get install libvideostream
 
 # Or build from source
 git clone https://github.com/EdgeFirstAI/videostream
@@ -43,55 +44,39 @@ sudo cmake --install build
 
 ### Build Dependencies
 
-```bash
-# Ubuntu/Debian
-sudo apt-get install -y \
-    build-essential \
-    cmake \
-    pkg-config \
-    libgstreamer1.0-dev \
-    libgstreamer-plugins-base1.0-dev
-```
+Rust 1.88 or newer. The crate does not link against `libvideostream` at build time.
 
 ## Usage
 
 This crate provides raw FFI bindings. **These are unsafe and require careful memory management.**
 
 ```rust
-use videostream_sys::*;
 use std::ffi::CString;
 
+// Load libvideostream.so
+let lib = videostream_sys::init().expect("libvideostream not found");
+
 unsafe {
-    // Initialize host (frame producer)
+    // Create a host (frame producer)
     let socket_path = CString::new("/tmp/vsl_socket").unwrap();
-    let mut host: *mut vsl_host_t = std::ptr::null_mut();
-    
-    let ret = vsl_host_init(
-        socket_path.as_ptr(),
-        640,  // width
-        480,  // height
-        VSL_PIXEL_FORMAT_RGBX as i32,
-        &mut host as *mut _,
-    );
-    
-    if ret == 0 {
+    let host = lib.vsl_host_init(socket_path.as_ptr());
+
+    if !host.is_null() {
         // Use the host...
-        
+
         // Clean up
-        vsl_host_destroy(host);
+        lib.vsl_host_release(host);
     }
 }
 ```
+
+All C functions are methods on the `VideoStreamLibrary` returned by `init()`.
 
 **For safe, idiomatic Rust usage, use the [`videostream`](https://crates.io/crates/videostream) crate instead.**
 
 ## Building
 
-This crate uses `bindgen` to generate bindings from the C headers. The build script (`build.rs`) will:
-
-1. Locate the installed `libvideostream` headers
-2. Generate Rust bindings using `bindgen`
-3. Link against the installed library
+The bindings in `src/ffi.rs` are generated from `include/videostream.h` by `update.sh` using `bindgen --dynamic-loading`. `libvideostream.so` is loaded at runtime with `libloading`; no link-time dependency exists.
 
 ```bash
 cargo build
@@ -110,7 +95,7 @@ When using these bindings directly, you must ensure:
 - Pointers are valid and properly aligned
 - Memory lifetimes are correctly managed
 - Thread safety is maintained (most functions are not thread-safe)
-- Return values are checked for errors (negative errno values)
+- Return values are checked for errors (NULL or negative return values with `errno` set)
 
 ## Documentation
 

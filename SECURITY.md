@@ -155,14 +155,14 @@ Security updates are distributed through:
 
 ```bash
 # Check installed version
-dpkg -l videostream 2>/dev/null || pip show videostream
+dpkg -l libvideostream 2>/dev/null || pip show videostream
 
 # Update via package manager (Debian/Ubuntu)
 sudo apt-get update
-sudo apt-get install --only-upgrade videostream
+sudo apt-get install --only-upgrade libvideostream
 
 # Verify new version
-dpkg -l videostream
+dpkg -l libvideostream
 ```
 
 **For source builds:**
@@ -215,9 +215,12 @@ sudo cmake --install build
 
 ```c
 #include <videostream.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 
-int secure_client_init(const char *pool_path, VStreamClient **client)
+VSLClient *secure_client_init(const char *pool_path)
 {
     // Validate pool path is not in world-writable location
     if (strncmp(pool_path, "/tmp/", 5) == 0) {
@@ -230,12 +233,18 @@ int secure_client_init(const char *pool_path, VStreamClient **client)
     if (stat(pool_path, &st) == 0) {
         if (st.st_mode & S_IWOTH) {
             fprintf(stderr, "Error: Pool path is world-writable\n");
-            return -EPERM;
+            errno = EPERM;
+            return NULL;
         }
     }
 
-    // Open client with timeout
-    return vstream_client_open(pool_path, client);
+    // Connect without automatic reconnection; returns NULL and sets errno on failure
+    VSLClient *client = vsl_client_init(pool_path, NULL, false);
+    if (client != NULL) {
+        // Bound the time spent waiting for frames (seconds)
+        vsl_client_set_timeout(client, 5.0f);
+    }
+    return client;
 }
 ```
 

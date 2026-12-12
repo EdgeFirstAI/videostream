@@ -77,7 +77,7 @@ flowchart TB
 
 **Purpose**: Validate isolated components without hardware dependencies.
 
-**Technologies**: C (CTest), Rust (cargo test), Python (pytest)
+**Technologies**: C test executables, Rust (cargo test, cargo nextest), Python (pytest)
 
 **Coverage**:
 - FourCC code handling and conversions
@@ -89,19 +89,21 @@ flowchart TB
 
 **Examples**:
 ```bash
-# C unit tests
-cmake --build build && ctest --test-dir build --output-on-failure
+# Everything with coverage (C library, Rust crates, Python package)
+make test
 
-# Rust unit tests
+# Rust unit tests (libvideostream.so must be built and discoverable)
 cargo test --package videostream
 
-# Python unit tests (when implemented)
-venv/bin/pytest videostream/tests/
+# Python tests
+venv/bin/pytest tests -v
 ```
+
+The C library is built with `cmake -S . -B build && cmake --build build`. CMake includes CTest but registers no tests, so `ctest` has nothing to run; the C test programs are executables under `build/src/`.
 
 **Platforms**: x86_64, aarch64, any Linux
 
-**CI**: GitHub Actions runs on ubuntu-latest (x86_64)
+**CI**: GitHub Actions runs on ubuntu-24.04 (x86_64) and ubuntu-24.04-arm (aarch64)
 
 ---
 
@@ -128,13 +130,14 @@ venv/bin/pytest videostream/tests/
 
 **Run**:
 ```bash
-build/src/vsl-test-host &
-build/src/vsl-test-client
+make test-ipc
 ```
+
+This runs `scripts/test_host_client.sh`, which starts `vsl-test-host` on a UNIX socket and checks that `vsl-test-client` receives frames. The CI equivalent is `.github/scripts/ipc-test.sh build`.
 
 **Platforms**: Any Linux (x86_64, aarch64, Raspberry Pi, etc.)
 
-**CI**: GitHub Actions ubuntu-latest
+**CI**: GitHub Actions ubuntu-24.04
 
 ---
 
@@ -177,11 +180,10 @@ cargo test test_camera_encode_h264_pipeline -- --ignored --nocapture --test-thre
 RUST_LOG=debug cargo test test_camera_encode_h264_pipeline -- --ignored --nocapture --test-threads=1
 ```
 
-**Performance Validation**:
-- Frame rate: ≥25 fps for encoded pipelines, ≥30 fps for raw
-- Throughput: ~5 Mbps @ 5000 kbps H.264 bitrate
-- Keyframe detection: ≥1 per 60 frames
-- Drop rate: <5%
+**Assertions**:
+- Frame rate: ≥25 fps for the H.264 and H.265 pipelines
+- At least one keyframe in the H.264 stream
+- At most 5% of frames dropped
 
 **Platforms**: NXP i.MX 8M Plus, NXP i.MX 95
 
@@ -194,9 +196,6 @@ The Hantro VPU decoder exhibits normal H.264 behavior with an **alternating fram
 **Characteristics**:
 - **50% decode success rate**: Only every other `decode_frame()` call returns a frame
 - **Pattern**: SFSFSFSF... (Success, Fail, Success, Fail...)
-- **Latency**: Bimodal distribution
-  - Buffered frames: 0-4ms (returns previously decoded frame)
-  - Processing frames: 200-250ms (processes new input frame)
 
 **Why This Happens**:
 - H.264 uses inter-frame prediction (P/B frames depend on reference frames)
@@ -205,15 +204,14 @@ The Hantro VPU decoder exhibits normal H.264 behavior with an **alternating fram
 
 **Example Flow**:
 ```
-Call 1: decode_frame(frame_1) → Buffer internally, return NULL (~200ms)
-Call 2: decode_frame(frame_2) → Return frame_1, buffer frame_2 (0-4ms)
-Call 3: decode_frame(frame_3) → Return frame_2, buffer frame_3 (~200ms)
-Call 4: decode_frame(frame_4) → Return frame_3, buffer frame_4 (0-4ms)
+Call 1: decode_frame(frame_1) → Buffer internally, return NULL
+Call 2: decode_frame(frame_2) → Return frame_1, buffer frame_2
+Call 3: decode_frame(frame_3) → Return frame_2, buffer frame_3
+Call 4: decode_frame(frame_4) → Return frame_3, buffer frame_4
 ```
 
 **Production Implications**:
 - Applications must buffer/skip frames to compensate for alternating pattern
-- Effective decode rate: 15 FPS from 30 FPS input (every other frame)
 - Verify decoded output size = 1,382,400 bytes for 1280×720 NV12
 
 **Validation**: Integration tests verify this behavior pattern programmatically.
@@ -294,7 +292,7 @@ cargo test --package videostream --test integration_pipeline \
   --target aarch64-unknown-linux-gnu --no-run
 
 # Deploy to target
-scp build-aarch64/libvideostream.so.2.0.0 root@<target-ip>:/tmp/vsl/lib/
+scp build-aarch64/libvideostream.so* root@<target-ip>:/tmp/vsl/lib/
 scp target/aarch64-unknown-linux-gnu/release/videostream root@<target-ip>:/tmp/vsl/bin/
 scp target/aarch64-unknown-linux-gnu/debug/deps/integration_pipeline-* \
     root@<target-ip>:/tmp/vsl/bin/integration_pipeline
@@ -321,7 +319,7 @@ RUST_LOG=debug ./bin/integration_pipeline test_camera_encode_h264_pipeline \
 
 # Test CLI
 ./bin/videostream stream /tmp/test.sock -d /dev/video3 -r 1280x720 \
-  --encode -b 5000 -f 30 --metrics
+  --encode -b 5000 -F 30 --metrics
 ```
 
 ### Manual Validation
@@ -330,7 +328,7 @@ RUST_LOG=debug ./bin/integration_pipeline test_camera_encode_h264_pipeline \
 ```bash
 # Record H.264 video
 ./bin/videostream record /tmp/test.h264 -d /dev/video3 -r 640x480 \
-  --format YUYV -b 2000 -f 30
+  --format YUYV -b 2000 -F 30
 
 # Verify playback
 vlc /tmp/test.h264
@@ -345,8 +343,6 @@ ffplay -f h264 -framerate 30 /tmp/test.h264
 
 # Terminal 2: Receive frames
 ./bin/videostream receive /tmp/vsl.sock -f 30 --metrics
-
-# Expected: 29+ fps, latency <500µs
 ```
 
 ---
@@ -361,18 +357,18 @@ flowchart TB
     end
 
     subgraph Test["Test Execution"]
-        C_TEST[C Tests via CTest]
+        C_TEST[C Tests via pytest and IPC test]
         RUST_TEST[Rust Tests]
     end
 
     subgraph Process["Coverage Processing"]
-        LCOV[lcov/genhtml]
+        LCOV[gcov/gcovr]
         LLVM[llvm-cov export]
     end
 
     subgraph Report["Reports"]
         HTML[HTML Report]
-        COV_INFO[coverage.info]
+        COV_INFO[Sonar XML and lcov]
     end
 
     C_BUILD --> C_TEST
@@ -384,7 +380,7 @@ flowchart TB
     LLVM --> HTML
 ```
 
-### C Library Coverage (lcov)
+### C Library Coverage (gcovr)
 
 **Build with Coverage**:
 ```bash
@@ -394,15 +390,17 @@ cmake --build build
 
 **Run Tests and Collect**:
 ```bash
-ctest --test-dir build --output-on-failure
+# Exercise the library through the Python tests and the IPC test
+LD_LIBRARY_PATH=$PWD/build VIDEOSTREAM_LIBRARY=$PWD/build/libvideostream.so venv/bin/pytest tests -v
+bash .github/scripts/ipc-test.sh build
 
 # Generate coverage report
-lcov --capture --directory build --output-file coverage.info
-lcov --remove coverage.info '/usr/*' 'ext/*' --output-file coverage.info
-genhtml coverage.info --output-directory build/coverage
+gcovr -r . --exclude 'ext/*' --html-details build/coverage.html build/
 ```
 
-**View Report**: Open `build/coverage/index.html`
+**View Report**: Open `build/coverage.html`
+
+`make test` runs the same steps for all three languages and writes `build/coverage_c_sonar.xml`, `build/coverage_rust.lcov` and `build/coverage_python.xml`.
 
 ### Rust Crate Coverage (cargo-llvm-cov)
 
@@ -420,11 +418,11 @@ cargo llvm-cov --package videostream --html
 
 ### Coverage Targets
 
-| Component | Target | Current |
-|-----------|--------|---------|
-| C Library | 70% | ~70% |
-| Rust Crate | 60% | ~60% |
-| Integration | Manual | Hardware-dependent |
+| Component | Target |
+|-----------|--------|
+| C Library | 70% |
+| Rust Crate | 60% |
+| Integration | Manual (hardware-dependent) |
 
 ### What's Not Covered
 
@@ -444,13 +442,13 @@ cargo llvm-cov --package videostream --html
 
 Integration tests collect the following metrics:
 
-| Metric | Description | Target |
-|--------|-------------|--------|
-| **Frame Rate** | Frames per second delivered | ≥25 fps (encoded), ≥30 fps (raw) |
-| **IPC Latency** | Time from host publish to client receive | <1 ms |
-| **Encode Latency** | VPU encoder processing time | 28-35 ms (H.264 720p) |
-| **Drop Rate** | Frames lost in pipeline | <5% |
-| **Warmup Frames** | Frames before stable operation | <10 |
+| Metric | Description |
+|--------|-------------|
+| **Frame Rate** | Frames per second delivered |
+| **Throughput** | Encoded bitrate |
+| **Drop Rate** | Frames lost in the pipeline |
+| **Keyframes** | Keyframes detected in the stream |
+| **Warmup Frames** | Frames excluded from the checks while the VPU starts (10) |
 
 ### Pipeline Analysis Tool
 
@@ -471,14 +469,6 @@ python tools/analyze_pipeline.py pipeline.log
 - Throughput metrics (FPS, Mbps)
 - Frame timing distribution
 - Warmup period analysis
-
-### Expected Performance (i.MX 8M Plus)
-
-| Pipeline | Latency | Throughput | Notes |
-|----------|---------|------------|-------|
-| Raw IPC | <1 ms | 30 fps | No encoding |
-| Camera → H.264 → IPC | ~32 ms | 30 fps | VPU encode dominates |
-| Full Encode-Decode | ~100 ms | 15 fps | VPU decode alternating pattern |
 
 ---
 
@@ -569,10 +559,10 @@ int main(void) {
 }
 ```
 
-**Add to CMakeLists.txt**:
+**Add to `src/CMakeLists.txt`**:
 ```cmake
-add_executable(vsl-test-feature src/test_feature.c)
-target_link_libraries(vsl-test-feature videostream)
+add_executable(vsl-test-feature test_feature.c)
+target_link_libraries(vsl-test-feature PRIVATE videostream)
 ```
 
 ---
@@ -604,24 +594,24 @@ target_link_libraries(vsl-test-feature videostream)
 **Development**: Run unit tests frequently during development
 ```bash
 cargo test --workspace
-ctest --test-dir build --output-on-failure
+venv/bin/pytest tests -v
 ```
 
 **Pre-Commit**: Ensure all unit and IPC tests pass
 ```bash
-cargo test --workspace
-build/src/vsl-test-shm
+make test
+make test-ipc
 ```
 
 **Release**: Validate on hardware before tagging
 ```bash
 # On i.MX 8M Plus target
 ./bin/integration_pipeline --ignored --nocapture
-./bin/videostream stream /tmp/test.sock -d /dev/video3 -e -f 30 --metrics
+./bin/videostream stream /tmp/test.sock -d /dev/video3 -e -F 30 --metrics
 ```
 
 **CI Expectations**:
-- ✅ All unit tests pass on ubuntu-latest
-- ✅ All IPC tests pass on ubuntu-latest
+- ✅ All unit tests pass on ubuntu-24.04
+- ✅ All IPC tests pass on ubuntu-24.04
 - ⚠️ Integration tests require manual execution on hardware
-- ✅ Build succeeds for x86_64 and aarch64 (manylinux2014)
+- ✅ Build succeeds for x86_64 and aarch64

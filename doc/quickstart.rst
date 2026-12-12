@@ -27,7 +27,7 @@ packages. For detailed build instructions, refer to the main README.md.
 
 **Prerequisites:**
 
-- CMake 3.10+
+- CMake 3.14+
 - GCC/Clang with C11 support
 - Linux kernel 5.15+
 - GStreamer 1.4+ development libraries (required only when building GStreamer plugins)
@@ -83,7 +83,7 @@ The host creates frames, allocates memory, and publishes them to connected clien
            return 1;
        }
 
-       printf("Frame allocated: %dx%d, %zu bytes\n",
+       printf("Frame allocated: %dx%d, %d bytes\n",
               vsl_frame_width(frame),
               vsl_frame_height(frame),
               vsl_frame_size(frame));
@@ -134,6 +134,7 @@ The client connects to the host and receives shared frames:
 .. code-block:: c
 
    #include <videostream.h>
+   #include <errno.h>
    #include <stdio.h>
    #include <unistd.h>
 
@@ -155,6 +156,9 @@ The client connects to the host and receives shared frames:
        while (1) {
            VSLFrame* frame = vsl_frame_wait(client, 0);
            if (!frame) {
+               if (errno == ETIMEDOUT) {
+                   continue;  // no frame within the client timeout
+               }
                perror("Failed to receive frame");
                break;
            }
@@ -188,6 +192,12 @@ The client connects to the host and receives shared frames:
        vsl_client_release(client);
        return 0;
    }
+
+``vsl_frame_wait()`` fails with ``ETIMEDOUT`` when no message arrives within
+the client timeout (``vsl_client_set_timeout()``, 1 second by default) and the
+client remains usable. ``vsl_frame_trylock()`` fails with ``ESTALE`` when the
+host has already released the frame, and with ``ECONNRESET`` or ``EPIPE`` when
+the connection was lost; the next ``vsl_frame_wait()`` connects again.
 
 **Compilation:**
 
@@ -224,8 +234,8 @@ These examples can be built and run using:
    make test-ipc
 
    # Or run individually
-   ./build/vsl-test-host /tmp/videostream_test.sock
-   ./build/vsl-test-client /tmp/videostream_test.sock 30
+   ./build/src/vsl-test-host /tmp/videostream_test.sock
+   ./build/src/vsl-test-client /tmp/videostream_test.sock 30
 
 GStreamer Integration
 ---------------------

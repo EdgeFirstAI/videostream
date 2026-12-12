@@ -135,13 +135,13 @@ html_theme = 'pydata_sphinx_theme'
 html_theme_options = {
     "navigation_depth": 6,
     "navbar_end": ["navbar-icon-links.html", "search-field.html"],
-    "footer_items": ["copyright"]
+    "footer_start": ["copyright"]
 }
 
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
-html_static_path = ['assets']
+html_static_path = []
 html_logo = "images/au-zone.png"
 
 # Custom sidebar templates, must be a dictionary that maps document names

@@ -25,7 +25,7 @@ Rust Dependencies:
     - Low-level FFI bindings for VideoStream Library
     - Internal component - part of this project
 
-  * log 0.4.29 (Apache-2.0 OR MIT)
+  * log 0.4.35 (Apache-2.0 OR MIT)
     - Logging facade
     - Copyright (c) 2014 The Rust Project Developers
     - https://github.com/rust-lang/log
@@ -62,8 +62,8 @@ copyrights, and version information, please refer to:
   1. The sbom.json file included in release artifacts, or
   2. The SBOM generated via GitHub Actions in this repository
 
-The SBOM is automatically generated using scancode-toolkit and conforms to the
-CycloneDX 1.3 specification. It provides comprehensive information about:
+The SBOM is generated with cargo-cyclonedx, cyclonedx-py and scancode-toolkit
+and conforms to the CycloneDX specification. It provides comprehensive information about:
   - All direct and transitive dependencies
   - License identifiers (SPDX format)
   - Copyright notices and attribution requirements
@@ -73,7 +73,7 @@ CycloneDX 1.3 specification. It provides comprehensive information about:
 To access the SBOM:
   - Download from GitHub Releases: https://github.com/EdgeFirstAI/videostream/releases
   - View in GitHub Actions artifacts: https://github.com/EdgeFirstAI/videostream/actions
-  - Generate locally: .github/scripts/generate_sbom.sh (requires scancode-toolkit)
+  - Generate locally: make sbom (requires scancode-toolkit)
 
 ================================================================================
 

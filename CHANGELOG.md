@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`CameraReader::color_encoding()` and `CameraReader::color_range()` resolve V4L2 `DEFAULT`** (Rust), following the kernel's `V4L2_MAP_YCBCR_ENC_DEFAULT` / `V4L2_MAP_QUANTIZATION_DEFAULT` rules as the EdgeFirst HAL does. The encoding follows the colorspace. The range is `full` for RGB, Bayer and HSV pixel formats whatever the colorspace, and follows the colorspace for YUV formats (`full` for `V4L2_COLORSPACE_JPEG`, `limited` for the other recognised colorspaces). A YUV `V4L2_COLORSPACE_JPEG` stream now reports `bt601` / `full` and an RGB stream reports `full` instead of `None`. The C accessors still return the raw V4L2 values. ([EDGEAI-2199])
-- The Rust colorimetry enums are documented as a mirror of `edgefirst_tensor::colorimetry`, and a test compares both for every V4L2 colorspace, xfer_func, ycbcr_enc and quantization combination of a YUV format, and checks RGB formats against the kernel rule. ([EDGEAI-2199])
+- The Rust colorimetry enums are documented as a mirror of `edgefirst_tensor::colorimetry`, and a test compares both for every V4L2 colorspace, xfer_func, ycbcr_enc and quantization combination of a YUV or RGB/HSV format. ([EDGEAI-2199])
 - **A `vsl_frame_wait` that times out keeps its connection** (`lib/client.c`) and the frame locks the client holds. ([TOP2-948])
 - **`vsl_client_disconnect` takes the client lock and cancels calls in progress** (`lib/client.c`). A `vsl_frame_wait`, `vsl_frame_trylock` or `vsl_frame_unlock` running on another thread returns with `ECANCELED`. It keeps the client's reconnect setting, so a later `vsl_frame_wait` connects again as `vsl_client_init` configured it. ([TOP2-948])
 - **`vsl_frame_trylock` waits for the host's reply** (`lib/client.c`) within the client timeout and fails with `ESTALE`, `ENOLCK`, `ETIMEDOUT`, `ECANCELED`, `ENOTCONN`, `ECONNRESET` or `EPIPE`. It no longer reconnects. Locking a frame the client already holds succeeds without another request, and locking a frame received before the client last connected fails with `ESTALE`. A lock the host grants after a timeout is released by `vsl_frame_unlock` or `vsl_frame_release`. When the host leaves all of the client's requests unanswered, the client closes the connection and the call fails with `ECONNRESET`. ([TOP2-948])
@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Replies to frame lock and unlock requests name their request** (`lib/host.c`, `lib/frame.h`) in fields that replies did not use, so a client can match a reply after an earlier one was dropped. Clients ignore these fields in replies from older hosts and match those replies in arrival order. ([TOP2-948])
 - **The client no longer creates timers or threads** (`lib/client.c`). The receive timeout is enforced by `poll()` alone. ([TOP2-948])
 - **Client timeout, disconnect and frame-wait documentation** (`include/videostream.h`, Rust, Python, `doc/gstreamer.rst`) lists the errors each call returns, describes `until` as a minimum frame timestamp, and gives the `vslsrc` `timeout` default as 1 s. ([TOP2-948])
+- **Dependencies updated** (`Cargo.toml`, `Cargo.lock`): `clap` 4.6.10, `libloading` 0.9.1, `rand` 0.10.5, `serde_json` 1.0.157, `edgefirst-tensor` 0.42.0 (tests only), `assert_cmd` 2.2.2 and `predicates` 3.1.4 (CLI tests only), and every compatible transitive update. ([TOP2-948])
+- **Documentation toolchain** (`doc/requirements.txt`, `doc/conf.py`) no longer pins `docutils` 0.19 and uses current `pydata-sphinx-theme` options. ([TOP2-948])
+- **`make sbom` runs the shared SBOM scripts** at the commit `.github/workflows/ci.yml` pins and writes `sbom/sbom.json` and the NOTICE it calls for to `sbom/`; `make verify-version` no longer checks per-crate CycloneDX files. ([TOP2-948])
+- **NOTICE lists every component in the SBOM.** ([TOP2-948])
+- **README, crate READMEs, the Sphinx guide, ARCHITECTURE, TESTING, CONTRIBUTING and SECURITY match the current API, CLI, build options and test commands.** ([TOP2-948])
 
 ### Fixed
 
@@ -37,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`vsl_frame_wait` reports `ECONNRESET` when the host closes the connection with reconnection disabled** (`lib/client.c`), instead of returning with `errno` 0. ([TOP2-948])
 - **Reconnecting no longer blocks while holding the client lock** (`lib/client.c`). Client sockets connect without blocking; a full host listen backlog fails the attempt. ([TOP2-948])
 - **`vsl_client_set_timeout` accepts any value** (`lib/client.c`). The timeout is rounded up to whole milliseconds and clamped, NaN selects the default, `NULL` sets `EINVAL`, and it is safe to call while another thread waits. ([TOP2-948])
+- **`serde_json` 1.0.151 was affected by RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659** (CLI); it is now 1.0.157. ([TOP2-948])
 - **Python error messages carry the library's `errno`** (`videostream/library.py`) instead of `Success`. ([TOP2-948])
 - **`vsl_frame_trylock` reported success before the host replied** (`lib/client.c`). Its reply loop exited on the first `EAGAIN`, so it returned 0 without the host's answer, reported locks on expired frames as granted, and left the reply to be read by a later `vsl_frame_trylock`, `vsl_frame_unlock` or `vsl_frame_wait` as its own. Replies are now matched to their requests. ([TOP2-948])
 - **Frames the host sent while `vsl_frame_trylock` or `vsl_frame_unlock` waited were dropped** (`lib/client.c`); they are kept for the next `vsl_frame_wait`. ([TOP2-948])

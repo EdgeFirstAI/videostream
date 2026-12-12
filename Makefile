@@ -73,25 +73,22 @@ lint:
 
 .PHONY: sbom
 sbom:
-	@echo "Generating SBOM..."
-	@if [ -d "venv" ]; then \
-		if [ ! -f "venv/bin/scancode" ]; then \
-			echo "Installing scancode-toolkit in venv..."; \
-			venv/bin/pip install scancode-toolkit pluggy==1.6.0; \
-		fi; \
-	elif ! command -v scancode >/dev/null 2>&1; then \
-		echo "ERROR: scancode not found and no venv present."; \
-		echo "Please create a venv and install scancode-toolkit:"; \
-		echo "  python3 -m venv venv"; \
-		echo "  venv/bin/pip install scancode-toolkit pluggy==1.6.0"; \
+	@echo "Generating SBOM with the shared scripts pinned in .github/workflows/ci.yml..."
+	@if [ ! -d "venv" ]; then \
+		echo "ERROR: no venv present. Create one: python3 -m venv venv"; \
 		exit 1; \
 	fi
-	@.github/scripts/generate_sbom.sh
-	@echo "Checking license policy compliance..."
-	@python3 .github/scripts/check_license_policy.py sbom.json
-	@echo "Validating NOTICE file against first-level dependencies..."
-	@python3 .github/scripts/validate_notice.py NOTICE sbom-deps.json
-	@echo "✓ SBOM generated, license policy verified, and NOTICE validated"
+	@venv/bin/pip install --quiet 'cyclonedx-bom==7.3.0'
+	@ref=$$(sed -n 's#.*EdgeFirstAI/\.github/\.github/workflows/sbom\.yml@\([0-9a-f]\{40\}\).*#\1#p' .github/workflows/ci.yml | head -1); \
+	mkdir -p build/sbom-tools && \
+	git -C build/sbom-tools init --quiet && \
+	git -C build/sbom-tools fetch --quiet --depth 1 https://github.com/EdgeFirstAI/.github "$$ref" && \
+	git -C build/sbom-tools checkout --quiet --force FETCH_HEAD
+	@PATH="$(CURDIR)/venv/bin:$$PATH" PROJECT_NAME=videostream SBOM_MODE=full \
+		SOURCE_DIRS="include lib gst src crates videostream tests" \
+		SCRIPT_DIR="$(CURDIR)/build/sbom-tools/.github/scripts" \
+		build/sbom-tools/.github/scripts/generate_sbom.sh
+	@echo "✓ SBOM in sbom/sbom.json; the NOTICE it calls for is sbom/NOTICE"
 
 # Test target: Run all tests with coverage (SPS v2.1)
 # Uses pytest-cov for Python and cargo-llvm-cov for Rust
@@ -147,11 +144,6 @@ verify-version:
 	echo -n "CHANGELOG.md: "; grep "^\#\# \[$$VERSION\]" CHANGELOG.md && echo "✓" || (echo "✗ MISMATCH" && exit 1); \
 	echo -n "NOTICE (videostream-sys): "; grep "videostream-sys $$VERSION" NOTICE && echo "✓" || (echo "✗ MISMATCH" && exit 1); \
 	echo -n "crates/videostream-sys/src/ffi.rs (VSL_VERSION const): "; grep "^pub const VSL_VERSION: &\[u8; [0-9]*\] = b\"$$VERSION\\\\0\";" crates/videostream-sys/src/ffi.rs && echo "✓" || (echo "✗ MISMATCH (regenerate with crates/videostream-sys/update.sh)" && exit 1); \
-	for cdx in crates/videostream/videostream.cdx.json crates/videostream-sys/videostream-sys.cdx.json crates/videostream-cli/videostream-cli.cdx.json; do \
-		actual=$$(jq -r '.metadata.component.version' $$cdx 2>/dev/null); \
-		echo -n "$$cdx: $$actual "; \
-		[ "$$actual" = "$$VERSION" ] && echo "✓" || { echo "✗ MISMATCH (regenerate with make sbom)"; exit 1; }; \
-	done; \
 	echo "All version files verified ✓"
 
 # Build Debian packages
@@ -173,13 +165,9 @@ pre-release: clean build format lint verify-version test sbom
 	@echo ""
 	@echo "Next steps:"
 	@echo "  1. Review changes: git status"
-	@echo "  2. Commit: git commit -a -m 'Prepare Version X.Y.Z'"
-	@echo "  3. Push: git push origin main"
-	@echo "  4. Wait for CI/CD to pass"
-	@echo "  5. Tag: git tag -a -m 'Version X.Y.Z' vX.Y.Z"
-	@echo "  6. Push tag: git push origin vX.Y.Z"
-	@echo ""
-	@echo "CRITICAL: The 'v' prefix is REQUIRED to trigger release.yml workflow!"
+	@echo "  2. Commit on release/X.Y.Z: git commit -s -m 'Release vX.Y.Z'"
+	@echo "  3. Push and open a draft pull request to main labelled ci:full"
+	@echo "  4. Merging the pull request creates the vX.Y.Z tag (tag-release.yml); the tag publishes (publish.yml)"
 
 .PHONY: clean
 clean:

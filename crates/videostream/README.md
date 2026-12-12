@@ -14,9 +14,8 @@ VideoStream provides inter-process video frame sharing with zero-copy transfers,
 
 - **Zero-Copy Frame Sharing** - Uses Linux DmaBuf and POSIX shared memory
 - **Multi-Consumer Support** - One producer, multiple concurrent consumers
-- **Thread-Safe** - Safe concurrent access to frame pools
-- **Reference Counting** - Automatic memory management
-- **Hardware Acceleration** - V4L2 camera capture and Hantro VPU encoding
+- **Thread-Safe** - `Client` is `Send + Sync`; `Frame` is `Send`
+- **Hardware Acceleration** - V4L2 camera capture and hardware H.264/H.265 encoding and decoding
 - **GStreamer Integration** - Pipeline-based video processing
 
 ### Use Cases
@@ -28,7 +27,8 @@ VideoStream provides inter-process video frame sharing with zero-copy transfers,
 
 ## Platform Support
 
-- **NXP i.MX8M Plus** - Full hardware acceleration (G2D, VPU, DmaBuf)
+- **NXP i.MX8M Plus** - Full hardware acceleration (G2D, Hantro VPU, DmaBuf)
+- **NXP i.MX 95** - V4L2 codec (Wave6 VPU), G2D, DmaBuf
 - **Generic ARM64/ARMv7** - Software fallback with shared memory
 - **x86_64** - Development and testing support
 
@@ -36,11 +36,11 @@ VideoStream provides inter-process video frame sharing with zero-copy transfers,
 
 ### Runtime Dependencies
 
-The VideoStream C library must be installed:
+The VideoStream C library (`libvideostream.so`) is loaded at runtime and must be installed. Set `VIDEOSTREAM_LIBRARY` to load it from a custom path.
 
 ```bash
 # Ubuntu/Debian
-sudo apt-get install libvideostream1
+sudo apt-get install libvideostream
 
 # Or build from source
 git clone https://github.com/EdgeFirstAI/videostream
@@ -52,15 +52,7 @@ sudo cmake --install build
 
 ### Build Dependencies
 
-```bash
-# Ubuntu/Debian
-sudo apt-get install -y \
-    build-essential \
-    cmake \
-    pkg-config \
-    libgstreamer1.0-dev \
-    libgstreamer-plugins-base1.0-dev
-```
+Rust 1.88 or newer. The crates do not link against `libvideostream` at build time.
 
 ## Quick Start
 
@@ -68,36 +60,36 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-videostream = "1.5"
+videostream = "2.6"
 ```
 
 ### Host (Frame Producer)
 
 ```rust
-use videostream::{Host, PixelFormat};
+use videostream::{frame::Frame, host::Host, timestamp};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a host to share 1920x1080 RGB frames
-    let mut host = Host::new(
-        "/tmp/videostream.sock",
-        1920,
-        1080,
-        PixelFormat::RGBX,
-    )?;
+    // Create a host listening on a UNIX socket
+    let host = Host::new("/tmp/videostream.sock")?;
 
-    // Simulate frame production
     loop {
-        // Get writable access to next frame buffer
-        let mut frame = host.get_write_buffer()?;
-        
+        // Allocate a 1920x1080 YUYV frame (stride 0 selects the default)
+        let frame = Frame::new(1920, 1080, 0, "YUYV")?;
+        frame.alloc(None)?;
+
         // Write frame data (e.g., from camera)
-        let data = frame.data_mut();
-        // ... fill data ...
-        
-        // Publish frame to all connected clients
-        host.publish_frame(frame)?;
-        
-        std::thread::sleep(std::time::Duration::from_millis(33)); // ~30 fps
+        let data = frame.mmap_mut()?;
+        data.fill(0);
+        frame.munmap()?;
+
+        // Publish the frame to connected clients for one second
+        let expires = timestamp()? + 1_000_000_000;
+        host.post(frame, expires, -1, -1, -1)?;
+
+        // Accept clients, service requests and expire frames
+        if host.poll(33)? > 0 {
+            host.process()?;
+        }
     }
 }
 ```
@@ -105,29 +97,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Client (Frame Consumer)
 
 ```rust
-use videostream::Client;
-use std::time::Duration;
+use videostream::client::{Client, Reconnect};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Connect to the host
-    let mut client = Client::connect("/tmp/videostream.sock")?;
+    // Connect to the host, reconnecting automatically if it restarts
+    let client = Client::new("/tmp/videostream.sock", Reconnect::Yes)?;
 
     loop {
-        // Wait for next frame (with timeout)
-        match client.wait_for_frame(Duration::from_secs(1))? {
-            Some(frame) => {
-                // Access frame data (zero-copy)
-                let data = frame.data();
-                let (width, height) = frame.dimensions();
-                
-                println!("Received {}x{} frame ({} bytes)", 
-                         width, height, data.len());
-                
-                // Process frame...
+        // Wait for the next frame (0 accepts the next frame)
+        match client.get_frame(0) {
+            Ok(frame) => {
+                // Lock the frame before accessing its data
+                frame.trylock()?;
+                let data = frame.mmap()?;
+                println!(
+                    "Received {}x{} frame ({} bytes)",
+                    frame.width()?,
+                    frame.height()?,
+                    data.len()
+                );
+                frame.munmap()?;
+                frame.unlock()?;
             }
-            None => {
-                println!("No frame received (timeout)");
-            }
+            // No frame within the client timeout
+            Err(videostream::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -151,21 +145,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
    └───────┘ └───────┘ └───────┘ └───────┘  - Thread-safe
 ```
 
-## Performance
-
-Benchmarks on NXP i.MX8M Plus (1080p@30fps):
-
-- **Frame Latency**: <3ms (DmaBuf), <10ms (shared memory)
-- **CPU Overhead**: <2% per client (frame distribution)
-- **Memory**: ~100KB per client (no frame copies)
-- **Throughput**: 60fps sustained with 3 concurrent clients
-
 ## Safety
 
 This crate provides safe wrappers around the unsafe FFI bindings in [`videostream-sys`](https://crates.io/crates/videostream-sys):
 
 - ✅ Memory safety through RAII and lifetimes
-- ✅ Thread safety with interior mutability patterns
 - ✅ Null pointer checks and error handling
 - ✅ Automatic resource cleanup (Drop implementations)
 
@@ -173,10 +157,8 @@ This crate provides safe wrappers around the unsafe FFI bindings in [`videostrea
 
 See the [examples directory](https://github.com/EdgeFirstAI/videostream/tree/main/crates/videostream/examples) for complete applications:
 
-- `host_basic.rs` - Simple frame producer
-- `client_basic.rs` - Simple frame consumer
-- `camera_capture.rs` - V4L2 camera integration
-- `multi_client.rs` - Multiple consumers
+- `test_host_process.rs` - Camera capture, encoding and posting frames from a host process
+- `test_client_process.rs` - Frame consumer in a separate process
 
 ## Documentation
 

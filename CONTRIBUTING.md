@@ -88,7 +88,7 @@ Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) before contribu
 
 **Required:**
 
-- **CMake** 3.10 or later
+- **CMake** 3.14 or later
 - **C Compiler** with C11 support (GCC 7+, Clang 6+, or MSVC 2019+)
 - **GStreamer** 1.4 or later (with development headers)
   - `gstreamer-1.0`
@@ -96,6 +96,7 @@ Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) before contribu
   - `gstreamer-app-1.0`
   - `gstreamer-allocators-1.0`
   - `glib-2.0`
+- **Rust** toolchain via [rustup](https://rustup.rs/) (for the `crates/` workspace; `rust-toolchain.toml` pins 1.94.0 and the minimum supported version is 1.88)
 - **Python** 3.8 or later (for running tests)
 - **Git** for version control
 
@@ -199,17 +200,17 @@ VideoStream supports several CMake options:
 | `ENABLE_DMABUF` | ON (Linux) | Enable Linux DmaBuf zero-copy support |
 | `ENABLE_G2D` | ON (Linux) | Enable G2D hardware acceleration (NXP) |
 | `ENABLE_VPU` | ON (Linux) | Enable VPU encoding/decoding (Hantro) |
+| `ENABLE_V4L2_CODEC` | ON (Linux) | Enable the V4L2 mem2mem codec backend |
+| `ENABLE_HANTRO_CODEC` | ON (Linux) | Enable the Hantro `libcodec.so` codec backend |
 | `ENABLE_OPENMP` | ON | Enable OpenMP threading |
 | `ENABLE_COVER` | OFF | Enable code coverage instrumentation |
-| `BUILD_TESTING` | OFF | Build test suite |
 
 **Example:**
 
 ```bash
 cmake -S . -B build \
       -DCMAKE_BUILD_TYPE=Debug \
-      -DENABLE_COVER=ON \
-      -DBUILD_TESTING=ON
+      -DENABLE_COVER=ON
 cmake --build build -j$(nproc)
 ```
 
@@ -246,10 +247,11 @@ docker run -v $PWD:/src deepview/yocto-sdk-imx8mp \
 After building, you'll find:
 
 - `build/libvideostream.so` - Core library
-- `build/gst/libgstvideostream.so` - GStreamer plugin
+- `build/libgstvideostream.so` - GStreamer plugin
 - `build/src/vsl-camhost` - Camera host example
 - `build/src/vsl-monitor` - Frame monitoring example
-- `build/src/vsl-framelock` - Frame locking demo
+- `build/vsl-framelock` - Frame locking demo
+- `build/src/vsl-test-host` and `build/src/vsl-test-client` - IPC test programs
 
 ---
 
@@ -269,12 +271,12 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j$(nproc)
 
 # Set library path for ctypes loading
-export VIDEOSTREAM_LIBRARY=./build/libvideostream.so.1
+export VIDEOSTREAM_LIBRARY=./build/libvideostream.so
 
 # Run tests
 venv/bin/pytest tests/
 
-# Or use make target (handles venv, env.sh, and library path automatically)
+# Or use make target (builds with coverage, then runs the Rust and Python suites with coverage)
 make test
 ```
 
@@ -316,16 +318,21 @@ venv/bin/pytest tests/
 
 **CI/CD:** Production environments use secure vaults (GitHub Secrets), not env.sh files.
 
-### Running C Unit Tests (Future)
-
-C unit tests are planned for a future release.
+### Running Rust Tests
 
 ```bash
-# Once implemented:
-cmake -S . -B build -DBUILD_TESTING=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
+cargo nextest run --workspace --all-features
 ```
+
+The Rust crates load `libvideostream.so` at runtime; set `LD_LIBRARY_PATH` to the `build` directory (or `VIDEOSTREAM_LIBRARY` to the library path) after building the C library.
+
+### Running the Host/Client IPC Test
+
+```bash
+make test-ipc
+```
+
+This runs `vsl-test-host` and `vsl-test-client` against each other over a UNIX socket. CMake does not register C tests with CTest, so `ctest` has nothing to run.
 
 ### Manual Testing
 
@@ -335,7 +342,7 @@ ctest --test-dir build --output-on-failure
 
 ```bash
 # Make sure the plugin is in GST_PLUGIN_PATH
-export GST_PLUGIN_PATH=$PWD/build/gst:$GST_PLUGIN_PATH
+export GST_PLUGIN_PATH=$PWD/build:$GST_PLUGIN_PATH
 
 # Verify plugin is detected
 gst-inspect-1.0 vslsink
@@ -350,7 +357,7 @@ gst-launch-1.0 videotestsrc ! \
 **Terminal 2 (Client):**
 
 ```bash
-export GST_PLUGIN_PATH=$PWD/build/gst:$GST_PLUGIN_PATH
+export GST_PLUGIN_PATH=$PWD/build:$GST_PLUGIN_PATH
 
 # Display the test pattern
 gst-launch-1.0 vslsrc path=/tmp/test-vsl ! autovideosink
@@ -359,11 +366,11 @@ gst-launch-1.0 vslsrc path=/tmp/test-vsl ! autovideosink
 #### Test C API
 
 ```bash
-# Run the monitor example
-build/src/vsl-monitor --help
+# Terminal 1: publish test frames
+build/src/vsl-test-host /tmp/test-vsl
 
-# Save frames as JPEG (requires running host)
-build/src/vsl-monitor --jpeg --rate 10 /tmp/test-vsl
+# Terminal 2: receive 30 frames
+build/src/vsl-test-client /tmp/test-vsl 30
 ```
 
 ### Memory Leak Testing
@@ -377,7 +384,7 @@ cmake --build build
 valgrind --leak-check=full \
          --show-leak-kinds=all \
          --track-origins=yes \
-         build/src/vsl-monitor /tmp/test-vsl
+         build/src/vsl-test-client /tmp/test-vsl 30
 ```
 
 ---
@@ -395,6 +402,18 @@ git remote add upstream https://github.com/EdgeFirstAI/videostream.git
 git fetch upstream
 ```
 
+### 2. Create a Branch
+
+Branch from an up-to-date `main`: `feature/EDGEAI-###-description` or `bugfix/EDGEAI-###-description`.
+
+### 3. Make and Verify Changes
+
+Run `make format`, `make lint` and `make test` before pushing. Update `CHANGELOG.md` under `[Unreleased]` for user-visible changes.
+
+### 4. Open a Pull Request
+
+Push the branch, open a pull request into `main` and fill in the pull request template. Open it as a draft until the checks are green.
+
 ---
 
 ## Code Style
@@ -410,7 +429,10 @@ We use **clang-format** with the included [.clang-format](.clang-format) configu
 **Format your code before committing:**
 
 ```bash
-# Format all C/C++ files
+# Format all C, Rust and Python sources
+make format
+
+# Or format C files directly
 find src lib gst include -name "*.[ch]" -exec clang-format -i {} \;
 
 # Or format specific files
@@ -420,37 +442,38 @@ clang-format -i lib/client.c
 **Key style rules:**
 
 - **Indentation**: 4 spaces (no tabs)
-- **Line length**: 100 characters maximum
-- **Braces**: K&R style (opening brace on same line, except for functions)
-- **Function names**: `snake_case` (e.g., `vstream_client_open`)
-- **Type names**: `CamelCase` with prefix (e.g., `VStreamClient`)
-- **Constants**: `UPPER_SNAKE_CASE` (e.g., `VSTREAM_MAX_CLIENTS`)
-- **Macros**: `UPPER_SNAKE_CASE` with `VSL_` prefix
+- **Line length**: 80 columns maximum
+- **Braces**: Linux style (opening brace on the same line, except for functions)
+- **Pointers**: `char* name` (asterisk attached to the type)
+- **Function names**: `snake_case` with `vsl_` prefix (e.g., `vsl_client_init`)
+- **Type names**: `CamelCase` with `VSL` prefix (e.g., `VSLClient`)
+- **Constants and macros**: `UPPER_SNAKE_CASE` with `VSL_` prefix (e.g., `VSL_VERSION`)
 
 **Example:**
 
 ```c
 // Good
-int vstream_client_open(const char *path, VStreamClient **client)
+int
+vsl_example_open(const char* path, VSLExample** example)
 {
-    if (path == NULL || client == NULL) {
+    if (path == NULL || example == NULL) {
         return -EINVAL;
     }
 
-    VStreamClient *new_client = calloc(1, sizeof(VStreamClient));
-    if (new_client == NULL) {
+    VSLExample* new_example = calloc(1, sizeof(VSLExample));
+    if (new_example == NULL) {
         return -ENOMEM;
     }
 
     // ... implementation ...
 
-    *client = new_client;
+    *example = new_example;
     return 0;
 }
 
 // Bad: Poor naming, inconsistent bracing, no error checking
-int OpenClient(char* p, void** c) {
-  void* x = malloc(sizeof(VStreamClient));
+int OpenExample(char* p, void** c) {
+  void* x = malloc(sizeof(VSLExample));
   *c = x;
   return 0;
 }
@@ -458,10 +481,9 @@ int OpenClient(char* p, void** c) {
 
 #### Naming Conventions
 
-- **Public API functions**: `vstream_*` prefix
-- **Internal functions**: `vsl_*` prefix or static functions
-- **Struct types**: `VStream*` prefix (e.g., `VStreamFrame`)
-- **Enum types**: `VStream*` prefix with `_t` suffix (e.g., `VStreamFormat_t`)
+- **Public API functions**: `vsl_<object>_*` (e.g., `vsl_host_init`, `vsl_client_init`, `vsl_frame_wait`)
+- **Internal functions**: static functions or `vsl_*` declared in headers under `lib/`
+- **Struct types**: `VSL*` prefix (e.g., `VSLClient`, `VSLFrame`)
 
 #### Documentation
 
@@ -469,24 +491,18 @@ Use **Doxygen-style** comments for public APIs:
 
 ```c
 /**
- * @brief Open a connection to a VideoStream frame pool as a client
+ * Connects to a VSLHost via UNIX domain socket.
  *
- * Opens a connection to an existing frame pool identified by the given path.
- * The path must match the path used by the host when creating the pool.
+ * @param path UNIX socket path matching the host's path
+ * @param userptr Optional user data pointer
+ * @param reconnect If true, automatically reconnect if the connection is lost
+ * @return Pointer to VSLClient object on success, NULL on failure (sets errno)
+ * @memberof VSLClient
  *
- * @param[in]  path    Path to the VideoStream IPC socket
- * @param[out] client  Pointer to receive the allocated client handle
- *
- * @return 0 on success, negative error code on failure
- * @retval 0       Success
- * @retval -EINVAL Invalid arguments (NULL pointers)
- * @retval -ENOMEM Out of memory
- * @retval -ENOENT Pool not found at the specified path
- *
- * @note The caller is responsible for closing the client with vstream_client_close()
- * @see vstream_client_close()
+ * @note The caller releases the client with vsl_client_release()
  */
-int vstream_client_open(const char *path, VStreamClient **client);
+VSLClient*
+vsl_client_init(const char* path, void* userptr, bool reconnect);
 ```
 
 #### Error Handling
@@ -497,7 +513,8 @@ int vstream_client_open(const char *path, VStreamClient **client);
 - Clean up resources on error paths
 
 ```c
-int vstream_frame_lock(VStreamClient *client, VStreamFrame *frame)
+int
+vsl_example_lock(VSLClient* client, VSLFrame* frame)
 {
     if (client == NULL || frame == NULL) {
         return -EINVAL;
@@ -508,7 +525,7 @@ int vstream_frame_lock(VStreamClient *client, VStreamFrame *frame)
         return -errno;
     }
 
-    int ret = send_lock_request(fd, frame->serial);
+    int ret = send_lock_request(fd, frame);
     if (ret < 0) {
         close(fd);  // Clean up on error
         return ret;
@@ -532,23 +549,24 @@ int vstream_frame_lock(VStreamClient *client, VStreamFrame *frame)
 ### Format
 
 ```
-Short summary (50 characters or less)
+EDGEAI-###: Short summary (50-72 characters)
 
-More detailed explanation if needed. Wrap at 72 characters.
-Explain the problem this commit solves and why this approach
-was chosen.
+More detailed explanation if needed. Explain the problem this commit
+solves and why this approach was chosen.
 
 - Bullet points are okay for listing changes
 - Use present tense ("Add feature" not "Added feature")
 - Reference issues: Fixes #123
 ```
 
+Every commit is signed off (`git commit -s`) to certify the Developer Certificate of Origin. External contributors without a JIRA key can omit the `EDGEAI-###:` prefix.
+
 ### Examples
 
 **Good commit messages:**
 
 ```
-Add DmaBuf support for NVIDIA Jetson platforms
+EDGEAI-###: Add DmaBuf support for NVIDIA Jetson platforms
 
 Extends the existing DmaBuf implementation to support NVIDIA Tegra
 memory allocators. This enables zero-copy video pipelines on Jetson
@@ -563,13 +581,13 @@ Fixes #45
 ```
 
 ```
-Fix memory leak in client disconnect path
+EDGEAI-###: Fix memory leak in client disconnect path
 
 The client cleanup code was not freeing the socket buffer allocated
 during connection. This caused a small memory leak on each client
 disconnect.
 
-- Free socket buffer in vstream_client_close()
+- Free socket buffer in vsl_client_release()
 - Add valgrind test to catch future leaks
 - Update tests to verify cleanup
 
@@ -593,9 +611,9 @@ fixed #45        # Should explain what was done
 
 Use the same format as commit messages:
 
-- **Feature**: "Add RTSP support for remote video sources"
-- **Bugfix**: "Fix memory leak in client disconnect"
-- **Docs**: "Improve API documentation with usage examples"
+- **Feature**: "EDGEAI-###: Add RTSP support for remote video sources"
+- **Bugfix**: "EDGEAI-###: Fix memory leak in client disconnect"
+- **Docs**: "EDGEAI-###: Improve API documentation with usage examples"
 
 ### PR Description Template
 
@@ -680,8 +698,8 @@ export GST_DEBUG=3  # For GStreamer debugging
 **Use GDB:**
 
 ```bash
-gdb --args ./build/src/vsl-monitor /tmp/test-vsl
-(gdb) break vstream_client_open
+gdb --args ./build/src/vsl-test-client /tmp/test-vsl 30
+(gdb) break vsl_client_init
 (gdb) run
 ```
 
@@ -689,7 +707,7 @@ gdb --args ./build/src/vsl-monitor /tmp/test-vsl
 
 ```bash
 valgrind --leak-check=full --track-origins=yes \
-         ./build/src/vsl-monitor /tmp/test-vsl
+         ./build/src/vsl-test-client /tmp/test-vsl 30
 ```
 
 ### Performance Profiling
@@ -698,7 +716,7 @@ valgrind --leak-check=full --track-origins=yes \
 
 ```bash
 # Record performance data
-perf record -g ./build/src/vsl-monitor /tmp/test-vsl
+perf record -g ./build/src/vsl-test-client /tmp/test-vsl 30
 
 # View results
 perf report
@@ -709,7 +727,7 @@ perf report
 **GStreamer plugin not found:**
 
 ```bash
-export GST_PLUGIN_PATH=$PWD/build/gst:$GST_PLUGIN_PATH
+export GST_PLUGIN_PATH=$PWD/build:$GST_PLUGIN_PATH
 gst-inspect-1.0 vslsink  # Should list the plugin
 ```
 
@@ -745,7 +763,7 @@ gst-inspect-1.0 vslsink  # Should list the plugin
 **For bugs or security issues:**
 
 - **Bugs**: [Open an issue](https://github.com/EdgeFirstAI/videostream/issues/new)
-- **Security**: Email support@au-zone.com with subject "Security Vulnerability"
+- **Security**: Email support@au-zone.com with subject "Security Vulnerability - VideoStream" (see [SECURITY.md](SECURITY.md))
 
 ---
 
