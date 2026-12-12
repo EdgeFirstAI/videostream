@@ -556,8 +556,8 @@ fn run_encode_pipeline_test(
         let expires = now + 5_000_000_000; // 5 second expiration
         host.post(output_frame, expires, -1, -1, -1)?;
 
-        // Poll for client activity (100ms timeout)
-        host.poll(100)?;
+        // Check for client activity without blocking.
+        host.poll(0)?;
         // CRITICAL: Always call process() to expire old frames, not just when there's client activity.
         // vsl_host_process() does two things: service clients AND expire frames.
         // If we only call it when poll() > 0, frames never expire and DMA memory exhausts.

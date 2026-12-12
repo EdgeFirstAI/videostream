@@ -252,7 +252,7 @@ main(int argc, char* argv[])
         }
 
         // Process host events (accept clients, expire frames)
-        if (vsl_host_poll(host, 100) > 0) { vsl_host_process(host); }
+        if (vsl_host_poll(host, 0) > 0) { vsl_host_process(host); }
 
         // Limit to ~30fps
         usleep(33333);
