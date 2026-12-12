@@ -568,10 +568,10 @@ while (running) {
     VSLFrame* dst = vsl_encoder_new_output_frame(encoder, width, height,
                                                  -1, -1, -1);
     int keyframe = 0;
-    if (vsl_encode_frame(encoder, src, dst, NULL, &keyframe) == 0) {
-        size_t size;
-        void* h264 = vsl_frame_mmap(dst, &size);
-        // ... publish h264/size (e.g., to Zenoh) ...
+    if (vsl_encode_frame(encoder, src, dst, NULL, &keyframe) > 0) {
+        void* h264 = vsl_frame_mmap(dst, NULL);
+        int size = vsl_frame_size(dst);
+        // ... publish size bytes of h264 (e.g., to Zenoh) ...
         vsl_frame_munmap(dst);
     }
 

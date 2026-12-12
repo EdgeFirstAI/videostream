@@ -97,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Client (Frame Consumer)
 
 ```rust
+use std::io::ErrorKind;
 use videostream::client::{Client, Reconnect};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -107,8 +108,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Wait for the next frame (0 accepts the next frame)
         match client.get_frame(0) {
             Ok(frame) => {
-                // Lock the frame before accessing its data
-                frame.trylock()?;
+                // Lock the frame before accessing its data. A frame the host
+                // has released, or one from a connection that was lost, is
+                // skipped.
+                match frame.trylock() {
+                    Ok(()) => {}
+                    Err(videostream::Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::StaleNetworkFileHandle
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 let data = frame.mmap()?;
                 println!(
                     "Received {}x{} frame ({} bytes)",
@@ -120,7 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 frame.unlock()?;
             }
             // No frame within the client timeout
-            Err(videostream::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(videostream::Error::Io(e)) if e.kind() == ErrorKind::TimedOut => {}
             Err(e) => return Err(e.into()),
         }
     }

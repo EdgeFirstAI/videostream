@@ -117,4 +117,5 @@ env.sh
 COVERAGE.md
 /todo/
 TODO.md
-TODO.txt/sbom/
+TODO.txt
+/sbom/

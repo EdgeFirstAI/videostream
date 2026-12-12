@@ -1,7 +1,7 @@
 # VideoStream Library - Architecture Guide
 
-**Version:** 2.3  
-**Last Updated:** 2026-04-24
+**Version:** 2.4  
+**Last Updated:** 2026-12-12
 
 ---
 

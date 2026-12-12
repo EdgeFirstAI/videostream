@@ -178,15 +178,15 @@ See :doc:`capi` for complete C API reference.
    // Create host
    let host = Host::new("/tmp/camera")?;
 
-   // Create, allocate and post a frame
-   let frame = Frame::new(1920, 1080, 0, "NV12")?;
-   frame.alloc(None)?;
-   let expires = timestamp()? + 1_000_000_000;
-   host.post(frame, expires, -1, -1, -1)?;
-
-   // Accept clients and expire frames
    loop {
-       if host.poll(100)? > 0 {
+       // Create, allocate and post a frame to the connected clients
+       let frame = Frame::new(1920, 1080, 0, "NV12")?;
+       frame.alloc(None)?;
+       let expires = timestamp()? + 1_000_000_000;
+       host.post(frame, expires, -1, -1, -1)?;
+
+       // Accept clients, service requests and expire frames
+       if host.poll(33)? > 0 {
            host.process()?;
        }
    }
