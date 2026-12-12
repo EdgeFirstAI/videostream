@@ -72,10 +72,9 @@ Originally developed as part of the DeepView project, VideoStream is now used by
 
 - **V4L2 Codec Backend** - Unified interface for Hantro VPU (i.MX 8M Plus) and Wave6 VPU (i.MX 95)
 - **Codec Support** - H.264 (AVC) and H.265 (HEVC) with profile/level configuration
-- **Rate Control** - CBR, VBR, and fixed QP encoding modes
+- **Bitrate Profiles** - Automatic, 5, 25, 50, and 100 Mbps target bitrates
 - **Zero-Copy Input** - Direct encoding from camera DmaBuf or shared memory
 - **Low Latency** - Hardware encoding minimizes CPU load and latency
-- **Multi-Stream** - Support for concurrent encoding streams
 
 ### Platform Support
 
@@ -146,13 +145,16 @@ videostream record output.h264 --frames 60 --device /dev/video3
 videostream convert output.h264 output.mp4
 
 # Stream camera frames to VSL socket (with H.264 encoding)
-videostream stream /tmp/camera.sock --encode --codec h264 &
+videostream stream /tmp/camera.sock --encode &
 
 # Receive frames and display metrics
 videostream receive /tmp/camera.sock --frames 100 --json
+
+# List V4L2 devices (cameras, encoders, decoders, converters)
+videostream devices
 ```
 
-For detailed CLI usage, run `videostream --help` or `videostream <command> --help`.
+The CLI is built with `cargo build --release -p videostream-cli` and is installed by the `videostream-tools` package. For detailed CLI usage, run `videostream --help` or `videostream <command> --help`.
 
 ---
 
@@ -309,7 +311,9 @@ gst-launch-1.0 vslsrc path=/tmp/vsl_camera ! \
 
 ```c
 #include <videostream.h>
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 // Client application accessing shared frames
 int main(int argc, char *argv[])
@@ -324,27 +328,29 @@ int main(int argc, char *argv[])
     printf("Connected to %s\n", vsl_client_path(client));
 
     while (1) {
-        // Wait for next frame (blocks until frame available)
+        // Wait for next frame (up to the client timeout, 1 second by default)
         // Pass 0 for "until" to get next available frame
         VSLFrame* frame = vsl_frame_wait(client, 0);
         if (!frame) {
-            fprintf(stderr, "Failed to receive frame: %s\n", strerror(errno));
+            if (errno != ETIMEDOUT) {
+                fprintf(stderr, "Failed to receive frame: %s\n", strerror(errno));
+            }
             continue;
         }
 
         // Lock frame for access
         if (vsl_frame_trylock(frame) < 0) {
             vsl_frame_release(frame);
-            continue;  // Frame no longer valid
+            continue;  // ESTALE: host released the frame; ECONNRESET/EPIPE: connection lost
         }
 
         // Access frame metadata
-        printf("Frame %ld: %dx%d, format=0x%x, pts=%ld\n",
-               vsl_frame_serial(frame),
+        printf("Frame %lld: %dx%d, format=0x%x, pts=%lld\n",
+               (long long) vsl_frame_serial(frame),
                vsl_frame_width(frame),
                vsl_frame_height(frame),
                vsl_frame_fourcc(frame),
-               vsl_frame_pts(frame));
+               (long long) vsl_frame_pts(frame));
 
         // Map frame memory
         size_t size;
@@ -508,7 +514,7 @@ VideoStream is organized into three main functional areas:
 ### 1. Frame Sharing Architecture
 
 - **Host/Client Model**: One process hosts frame pool, multiple clients consume
-- **Threading**: Multi-threaded host with GStreamer task thread for client servicing
+- **Threading**: The host is serviced by the caller through `vsl_host_poll()` and `vsl_host_process()`; vslsink runs them on a GStreamer task thread
 - **IPC Protocol**: UNIX domain sockets with file descriptor passing (SCM_RIGHTS)
 - **Memory Management**: DmaBuf zero-copy or POSIX shared memory fallback
 
@@ -524,7 +530,7 @@ VideoStream is organized into three main functional areas:
 - **V4L2 codec wrapper**: Abstraction layer for Hantro VPU (i.MX 8M Plus) and Wave6 VPU (i.MX 95)
 - **Zero-copy encoding**: Direct encoding from DmaBuf or camera buffers
 - **Buffer recycling**: Efficient frame buffer reuse for low latency
-- **Bitrate control**: Configurable CBR/VBR encoding modes
+- **Bitrate control**: Automatic or fixed 5/25/50/100 Mbps profiles
 - **Device discovery**: Automatic V4L2 device probing by capability
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed threading diagrams, data flow, and internal design.
@@ -538,33 +544,40 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed threading diagrams, data flo
 VideoStream provides the camera I/O and encoding foundation:
 
 ```c
-// Typical edgefirst-camera integration pattern
+// Camera capture feeding the hardware encoder
+vsl_camera* cam = vsl_camera_open_device("/dev/video0");
+int width = 1920, height = 1080, buf_count = 4;
+uint32_t fourcc = VSL_FOURCC('Y', 'U', 'Y', 'V');
+vsl_camera_init_device(cam, &width, &height, &buf_count, &fourcc);
 
-// 1. Open camera via VideoStream V4L2 interface
-int camera = v4l2_open_device("/dev/video0");
-v4l2_configure(camera, 1920, 1080, V4L2_PIX_FMT_NV12, 30);
+VSLEncoder* encoder = vsl_encoder_create(VSL_ENCODE_PROFILE_AUTO,
+                                         VSL_FOURCC('H', '2', '6', '4'), 30);
+vsl_camera_start_capturing(cam);
 
-// 2. Initialize hardware encoder
-VPUEncoder *encoder = vpu_encoder_create();
-vpu_encoder_configure(encoder, &encode_params);
-
-// 3. Capture and encode loop
 while (running) {
-    // Capture frame from camera
-    struct v4l2_buffer buffer;
-    v4l2_capture_frame(camera, &buffer);
+    vsl_camera_buffer* buf = vsl_camera_get_data(cam);
+    if (!buf) { continue; }
 
-    // Encode frame using hardware VPU
-    uint8_t *h264_data;
-    size_t h264_size;
-    vpu_encoder_encode_frame(encoder, buffer.data, &h264_data, &h264_size);
+    // Wrap the camera DmaBuf in a frame (no copy)
+    VSLFrame* src = vsl_frame_init(width, height,
+                                   vsl_camera_buffer_bytes_per_line(buf),
+                                   fourcc, NULL, NULL);
+    vsl_frame_attach(src, vsl_camera_buffer_dma_fd(buf),
+                     vsl_camera_buffer_length(buf), 0);
 
-    // Publish to Zenoh middleware
-    zenoh_publish("/camera/h264", h264_data, h264_size);
+    VSLFrame* dst = vsl_encoder_new_output_frame(encoder, width, height,
+                                                 -1, -1, -1);
+    int keyframe = 0;
+    if (vsl_encode_frame(encoder, src, dst, NULL, &keyframe) > 0) {
+        void* h264 = vsl_frame_mmap(dst, NULL);
+        int size = vsl_frame_size(dst);
+        // ... publish size bytes of h264 (e.g., to Zenoh) ...
+        vsl_frame_munmap(dst);
+    }
 
-    // Release resources
-    vpu_encoder_release_output(encoder, h264_data);
-    v4l2_release_frame(camera, &buffer);
+    vsl_frame_release(dst);
+    vsl_frame_release(src);
+    vsl_camera_release_buffer(cam, buf);
 }
 ```
 

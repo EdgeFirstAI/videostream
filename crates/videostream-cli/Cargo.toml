@@ -15,8 +15,8 @@ name = "videostream"
 path = "src/main.rs"
 
 [dev-dependencies]
-assert_cmd = "2.0"
-predicates = "3.0"
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
 serial_test.workspace = true
 serde_json.workspace = true
 

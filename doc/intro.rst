@@ -7,7 +7,7 @@ providing zero-copy frame sharing, V4L2 camera capture, and hardware-accelerated
 Originally developed as part of the DeepView project, VideoStream is now the foundation for 
 EdgeFirst Perception's video pipeline and is available as a standalone library for embedded vision applications.
 
-Version: **1.5.4**
+Version: **2.6.1**
 
 Core Capabilities
 -----------------
@@ -34,7 +34,7 @@ VideoStream delivers three essential capabilities for embedded video application
 
 3. **Hardware H.264/H.265 Encoding**
 
-   - Hantro VPU integration for hardware-accelerated encoding on NXP i.MX8
+   - V4L2 codec backend (Hantro VPU on i.MX 8M Plus, Wave6 VPU on i.MX 95) and Hantro libcodec backend for hardware-accelerated encoding
    - Zero-copy input from DmaBuf or camera buffers
    - Configurable bitrate profiles (5-100 Mbps)
    - Low-power encoding with minimal CPU load
@@ -46,10 +46,8 @@ Key Features
 **Performance Optimized for Embedded**
 
 - **Zero-copy operation**: DmaBuf file descriptor passing eliminates memory copies
-- **Low latency**: <3ms frame distribution overhead
-- **Minimal CPU usage**: <2% CPU for frame sharing at 1080p@30fps
 - **Hardware acceleration**: Leverages G2D and Hantro VPU on NXP i.MX8M Plus
-- **Multi-client support**: 1080p@60fps with 3 clients, 4K@30fps with 1 client
+- **Multi-client support**: one host serves frames to several clients
 
 **Robust and Reliable**
 
@@ -73,6 +71,7 @@ Supported Platforms
 **Hardware Platforms**
 
 - **NXP i.MX8M Plus**: Full support (G2D, VPU, DmaBuf)
+- **NXP i.MX 95**: V4L2 codec (Wave6 VPU), G2D, DmaBuf
 - **NXP i.MX8M**: DmaBuf + basic acceleration
 - **Generic ARM64/ARMv7**: POSIX shared memory fallback
 - **x86_64**: Development and testing (shared memory mode)
@@ -108,7 +107,7 @@ VideoStream uses a **Host/Client IPC architecture** for frame sharing:
 **Host (Producer)**
 
 - Creates UNIX domain socket (e.g., ``/tmp/camera``)
-- Registers frames with DmaBuf file descriptors
+- Creates frames with ``vsl_frame_init()`` and ``vsl_frame_alloc()`` (or ``vsl_frame_attach()`` for existing DmaBuf file descriptors) and posts them to the host
 - Broadcasts frame availability to all connected clients
 - Manages frame lifecycle and expiry
 
@@ -116,17 +115,17 @@ VideoStream uses a **Host/Client IPC architecture** for frame sharing:
 
 - Connects to host via UNIX socket
 - Receives frame metadata and DmaBuf FDs via SCM_RIGHTS
-- Maps frames for read-only access
+- Locks frames with ``vsl_frame_trylock()`` before mapping them
 - Unlocks frames when processing complete
 
 **Frame Lifecycle**
 
-1. Host registers frame with ``vsl_frame_register()``
+1. Host creates and allocates a frame, then posts it with ``vsl_host_post()``
 2. Frame broadcast to all clients via IPC
-3. Clients lock frame with ``vsl_frame_wait()`` or ``vsl_frame_trylock()``
+3. Clients receive the frame with ``vsl_frame_wait()`` and lock it with ``vsl_frame_trylock()``
 4. Clients access frame data (zero-copy via mmap)
-5. Clients unlock with ``vsl_frame_unlock()``
-6. Frame automatically released when expired or all clients unlock
+5. Clients unlock with ``vsl_frame_unlock()`` and release with ``vsl_frame_release()``
+6. Host releases the frame when it expires and no client holds a lock
 
 GStreamer Integration
 ---------------------
@@ -161,9 +160,9 @@ Programming Interfaces
 
 **C API** - Primary interface with comprehensive functionality
 
-- Host API: ``vsl_host_init()``, ``vsl_frame_register()``, ``vsl_host_post()``
-- Client API: ``vsl_client_init()``, ``vsl_frame_wait()``, ``vsl_frame_unlock()``
-- Frame API: ``vsl_frame_alloc()``, ``vsl_frame_mmap()``, ``vsl_frame_sync()``
+- Host API: ``vsl_host_init()``, ``vsl_host_post()``, ``vsl_host_poll()``, ``vsl_host_process()``
+- Client API: ``vsl_client_init()``, ``vsl_frame_wait()``, ``vsl_frame_trylock()``, ``vsl_frame_unlock()``
+- Frame API: ``vsl_frame_init()``, ``vsl_frame_alloc()``, ``vsl_frame_mmap()``, ``vsl_frame_sync()``
 - Camera API: ``vsl_camera_open_device()``, ``vsl_camera_get_data()``
 - Encoder API: ``vsl_encoder_create()``, ``vsl_encode_frame()``
 - Decoder API: ``vsl_decoder_create()``, ``vsl_decode_frame()``
@@ -174,16 +173,25 @@ See :doc:`capi` for complete C API reference.
 
 .. code-block:: rust
 
-   use videostream::{Host, Frame};
+   use videostream::{frame::Frame, host::Host, timestamp};
 
    // Create host
    let host = Host::new("/tmp/camera")?;
 
-   // Register and share frames
-   let frame = Frame::register(&host, fd, width, height, fourcc, size)?;
-   host.post(&frame)?;
+   loop {
+       // Create, allocate and post a frame to the connected clients
+       let frame = Frame::new(1920, 1080, 0, "NV12")?;
+       frame.alloc(None)?;
+       let expires = timestamp()? + 1_000_000_000;
+       host.post(frame, expires, -1, -1, -1)?;
 
-See :doc:`Rust documentation <https://docs.rs/videostream>` for Rust API details.
+       // Accept clients, service requests and expire frames
+       if host.poll(33)? > 0 {
+           host.process()?;
+       }
+   }
+
+See the `Rust documentation <https://docs.rs/videostream>`_ for Rust API details.
 
 **GStreamer Plugins** - No-code/low-code integration
 
@@ -263,9 +271,9 @@ Support and Resources
 **Documentation**
 
 - EdgeFirst Docs: https://doc.edgefirst.ai/test/perception/videostream/
-- API Reference: :doc:`capi`, :doc:`Rust docs <https://docs.rs/videostream>`
+- API Reference: :doc:`capi`, `Rust docs <https://docs.rs/videostream>`_
 - GStreamer Guide: :doc:`gstreamer`
-- C Samples: :doc:`csamples`
+- C Samples: ``src/`` in the source repository (``test_host.c``, ``test_client.c``, ``camhost.c``)
 
 **Commercial Support**
 

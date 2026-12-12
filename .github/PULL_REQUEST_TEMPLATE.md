@@ -65,8 +65,9 @@ If this PR changes the version (releases only):
 - [ ] Updated `Cargo.toml` - `version = "X.Y.Z"`
 - [ ] Updated `pyproject.toml` - `version = "X.Y.Z"`
 - [ ] Updated `doc/conf.py` - `version = 'X.Y.Z'` (single quotes!)
-- [ ] Updated `debian/changelog` - `videostream (X.Y.Z-1) stable`
-- [ ] Updated `CHANGELOG.md` - Moved `[Unreleased]` to `[X.Y.Z]` with date
+- [ ] Updated `crates/videostream-sys/src/ffi.rs` - `VSL_VERSION` constant (`crates/videostream-sys/update.sh`)
+- [ ] Updated `NOTICE` - `videostream-sys X.Y.Z`
+- [ ] Updated `CHANGELOG.md` - Moved `[Unreleased]` to `[X.Y.Z]` with date (`debian/changelog` is generated from it)
 - [ ] Verified with `make verify-version`
 
 ## License and Legal

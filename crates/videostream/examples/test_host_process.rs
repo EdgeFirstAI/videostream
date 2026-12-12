@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         host.post(output_frame, expires, -1, -1, -1)?;
         let post_time = before_post.elapsed();
 
-        host.poll(100)?;
+        host.poll(0)?;
         host.process()?;
 
         if i < 5 || i % 20 == 0 {

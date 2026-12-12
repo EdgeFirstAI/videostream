@@ -71,9 +71,9 @@ cmake --build build 2>&1 | tee build-output.log
 ## Technology Stack
 
 - **C11** with `-Wall -Wextra -Werror`, clang-format, negative errno error handling
-- **Rust** stable (1.88+), `cargo fmt`, `cargo clippy -- -D warnings`
+- **Rust** 1.94.0 pinned in `rust-toolchain.toml` (MSRV 1.88), `cargo fmt`, `cargo clippy -- -D warnings`
 - **Python** 3.8+, autopep8, always in venv
-- **Build:** CMake 3.10+
+- **Build:** CMake 3.14+
 - **Dependencies:** GStreamer 1.4+ (LGPL-2.1), GLib 2.0+, pthread
 - **Platforms:** NXP i.MX 8M Plus, NXP i.MX 95, ARM64/ARMv7, x86_64
 - **Acceleration:** G2D, Hantro VPU (i.MX 8M Plus), Wave6 VPU (i.MX 95), V4L2 DmaBuf
@@ -92,17 +92,20 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 
 # Makefile targets
-make test              # Run tests with coverage
+make build             # Build C (coverage), Rust and the editable Python package
+make test              # Build, then run tests with coverage
+make test-ipc          # Host/client IPC test
 make format            # Format C, Rust, Python
 make lint              # cargo clippy
-make sbom              # SBOM + license check
+make sbom              # SBOM + license + NOTICE check (shared scripts at the CI pin; writes sbom/)
+make deb               # Debian packages
 make verify-version    # Check version consistency
 make pre-release       # All pre-release checks
 make doc               # Sphinx + Doxygen HTML
 make clean             # Clean artifacts
 ```
 
-**CMake Options:** `ENABLE_GSTREAMER`, `ENABLE_DMABUF`, `ENABLE_G2D`, `ENABLE_VPU`, `ENABLE_V4L2_CODEC`, `ENABLE_HANTRO_CODEC`, `BUILD_TESTING`, `ENABLE_COVER` (all ON/OFF).
+**CMake Options:** `ENABLE_GSTREAMER`, `ENABLE_DMABUF`, `ENABLE_G2D`, `ENABLE_VPU`, `ENABLE_V4L2_CODEC`, `ENABLE_HANTRO_CODEC`, `ENABLE_COVER` (all ON/OFF).
 
 ## Cross-Compilation for aarch64
 
@@ -142,7 +145,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 ### Deploy to Target
 
 ```bash
-scp build-aarch64/libvideostream.so.* root@<target>:/usr/lib/
+scp build-aarch64/libvideostream.so* root@<target>:/usr/lib/
 scp target/aarch64-unknown-linux-gnu/release/videostream root@<target>:/usr/local/bin/
 ```
 
@@ -179,16 +182,6 @@ export RUST_LOG=debug
 ls -la /dev/video* /dev/dma_heap/*
 videostream info
 ```
-
-**Performance targets (i.MX 8M Plus):**
-
-| Metric | Target |
-|--------|--------|
-| Frame latency (DmaBuf) | <3ms |
-| Frame latency (shm) | <10ms |
-| Throughput (1080p, 3 clients) | 60fps |
-| CPU usage (1080p30 distribution) | <2% |
-| Memory per client | <100KB |
 
 ## i.MX 95 Device Tree Configuration
 
@@ -278,7 +271,7 @@ make test
 
 # Manual
 [ -f env.sh ] && source env.sh
-export VIDEOSTREAM_LIBRARY=./build/libvideostream.so.1
+export VIDEOSTREAM_LIBRARY=./build/libvideostream.so
 venv/bin/pytest tests/
 ```
 
@@ -290,8 +283,8 @@ See [TESTING.md](../TESTING.md) for the full testing strategy including on-targe
 
 | Tier | Trigger | What runs |
 |------|---------|-----------|
-| **Quick** | every push to a non-draft PR | fmt, clippy (x86_64 and aarch64 check-only), nextest, workflow lint and dependency license policy (shared `rust-quick`); pytest and the host/client IPC test (`quick-c`) |
-| **Full** | `ci:full` label | `videostream-full.yml`: coverage builds on x86_64 and aarch64, on-target lane on a `camera-v4l2` board, SonarCloud; full scancode SBOM |
+| **Quick** | every push to a non-draft PR | fmt, clippy (x86_64 and aarch64 check-only), nextest, workflow lint and dependency license policy (shared `rust-quick`); pytest and the host/client IPC test (`quick-c`); `release-behind` on `release/*` PRs |
+| **Full** | `ci:full` label, merge queue | `videostream-full.yml`: coverage builds on x86_64 and aarch64, on-target lane on a `camera-v4l2` board, SonarCloud; full scancode SBOM (shared `sbom` workflow with `notice-check: warn`, so a NOTICE gap warns instead of failing) |
 | **Hardware only** | `ci:hardware` label | the aarch64 build and the on-target lane |
 | **Nightly** | schedule, only when `main` moved | Full plus `cargo audit` |
 

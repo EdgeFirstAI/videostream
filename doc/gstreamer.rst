@@ -16,10 +16,10 @@ The VideoStream GStreamer plugins implement the Host/Client IPC architecture:
 **Key Features**
 
 - Zero-copy frame sharing via DmaBuf (Linux)
-- Automatic fallback to POSIX shared memory
+- System-memory buffers are copied into a pool of DMA-BUF buffers (``pool-size``)
 - Multi-client support (one producer, many consumers)
 - Thread-safe frame lifecycle management
-- Automatic reconnection on client disconnect
+- Automatic reconnection of ``vslsrc`` when the connection is lost (``reconnect``)
 - Configurable frame lifespans
 - PTS/DTS timestamp preservation
 
@@ -91,7 +91,7 @@ The plugins are built automatically when GStreamer development files are detecte
 
    # Expected output
    Factory Details:
-     Rank                     none (0)
+     Rank                     primary (256)
      Long-name                VideoStream Sink
      Klass                    Sink/Video
      Description              DMA-enabled cross-process GStreamer pipeline
@@ -127,7 +127,11 @@ by other processes.
    * - ``lifespan``
      - Int64 (ms)
      - ``100``
-     - Frame lifespan in milliseconds. Frames expire after this duration.
+     - Lifespan of unlocked frames in milliseconds (0 to INT64_MAX). Frames expire after this duration unless a client holds a lock on them.
+   * - ``pool-size``
+     - UInt
+     - ``8``
+     - Number of pre-allocated DMA buffers used when upstream does not provide DmaBuf memory (1 to 64). Cannot be changed once the pool is initialized.
 
 **Supported Formats**
 
@@ -139,8 +143,8 @@ vslsink accepts the following raw video formats:
 
 **Requirements**
 
-- Input buffers **must use DmaBuf memory** (``GstDmaBufAllocator``)
-- vslsink will reject buffers without DmaBuf backing
+- Input buffers with DmaBuf memory (``GstDmaBufAllocator``) are shared without copying
+- Buffers in system memory are copied into a pooled DMA-BUF allocated from ``/dev/dma_heap/linux,cma`` or ``/dev/dma_heap/system``; one of these must exist
 - Most hardware sources (v4l2src, waylandsrc) provide DmaBuf naturally
 
 **Example Usage**
@@ -163,10 +167,10 @@ vslsink accepts the following raw video formats:
 - Creates VSL Host on ``start()``
 - Launches background GstTask for client servicing (``vsl_host_poll()``, ``vsl_host_service()``)
 - On each frame:
-  1. Extracts DmaBuf FD from GstBuffer
+  1. Extracts DmaBuf FD from GstBuffer, or copies system memory into a pooled DMA-BUF
   2. Registers frame with ``vsl_frame_register()``
-  3. Attaches GstMemory reference to frame userdata
-  4. Frame cleanup callback unrefs GstMemory when expired
+  3. Attaches GstMemory reference (or pool entry) to frame userdata
+  4. Frame cleanup callback unrefs GstMemory (or returns the pool entry) when expired
 - Processes host events with 1000ms poll timeout
 - Stops task and releases host on ``stop()``
 
@@ -198,15 +202,15 @@ GStreamer buffers.
      - Seconds to wait for data, or for a reply to a frame lock, from the host. 0 uses the library default of 1 second. Without ``reconnect`` a receive timeout ends the stream with an error.
    * - ``dts``
      - Boolean
-     - ``FALSE``
-     - Set DTS timestamp from frame metadata.
+     - ``TRUE``
+     - Set DTS timestamp from frame metadata. When false the buffer DTS is unset.
    * - ``pts``
      - Boolean
-     - ``FALSE``
-     - Set PTS timestamp from frame metadata.
+     - ``TRUE``
+     - Set PTS timestamp from frame metadata. When false the buffer PTS is unset.
    * - ``reconnect``
      - Boolean
-     - ``FALSE``
+     - ``TRUE``
      - Automatically reconnect if connection lost, and keep waiting when no frame arrives within ``timeout``.
 
 **Supported Formats**
@@ -214,7 +218,8 @@ GStreamer buffers.
 vslsrc auto-negotiates caps based on received frame metadata:
 
 - Detects format from FourCC code
-- Configures width, height, framerate from first frame
+- Configures format, width and height from the first frame (no framerate)
+- A later frame with a different format, width or height ends the stream with ``GST_FLOW_NOT_SUPPORTED``
 - Outputs DmaBuf-backed GstBuffers (``GstDmaBufMemory``)
 
 **Example Usage**
@@ -224,14 +229,14 @@ vslsrc auto-negotiates caps based on received frame metadata:
    # Basic usage - connect to host
    gst-launch-1.0 vslsrc path=/tmp/camera ! autovideosink
 
-   # Enable reconnection
-   gst-launch-1.0 vslsrc path=/tmp/camera reconnect=true ! autovideosink
+   # Fail instead of reconnecting when the host goes away
+   gst-launch-1.0 vslsrc path=/tmp/camera reconnect=false ! autovideosink
 
    # Set socket timeout to 5 seconds
    gst-launch-1.0 vslsrc path=/tmp/camera timeout=5.0 ! autovideosink
 
-   # Preserve PTS timestamps from producer
-   gst-launch-1.0 vslsrc path=/tmp/camera pts=true ! autovideosink
+   # Ignore PTS timestamps from producer
+   gst-launch-1.0 vslsrc path=/tmp/camera pts=false ! autovideosink
 
 **Internal Behavior**
 
@@ -240,11 +245,11 @@ vslsrc auto-negotiates caps based on received frame metadata:
 - On each frame request (``create()``):
   1. Calls ``vsl_frame_wait()`` to receive the next frame
   2. Extracts frame metadata (width, height, fourcc, timestamp)
-  3. Locks the frame with ``vsl_frame_trylock()``; a frame the host has already released, or that cannot be locked in time, is skipped and the next one is used
+  3. Locks the frame with ``vsl_frame_trylock()``; a frame that fails with ``ESTALE`` (released by the host, or received on an earlier connection), ``ENOLCK``, ``ETIMEDOUT``, ``ENOTCONN``, ``ECONNRESET`` or ``EPIPE`` is skipped and the next one is used
   4. Wraps DmaBuf FD in GstDmaBufMemory
   5. Creates GstBuffer with memory and metadata
   6. Attaches frame unlock callback to buffer dispose
-- Implements ``unlock()`` with ``vsl_client_disconnect()``; a wait or lock cancelled by it waits in ``gst_base_src_wait_playing()`` and continues once the element is playing again
+- Implements ``unlock()`` with ``vsl_client_disconnect()`` and a flush sequence counter; a wait or lock cancelled by it waits in ``gst_base_src_wait_playing()`` and continues once the element is playing again
 - Unlocks frame with ``vsl_frame_unlock()`` when buffer finalized
 - Disconnects and releases client on ``stop()``
 
@@ -447,17 +452,19 @@ Extracts timestamps from input buffers and stores in frame metadata:
 
 **vslsrc Behavior**
 
-By default, vslsrc uses ``gst_base_src_set_do_timestamp(TRUE)`` to generate 
-timestamps based on pipeline clock. Enable ``pts`` or ``dts`` properties to 
-use frame metadata timestamps instead:
+By default the ``pts`` and ``dts`` properties are ``TRUE`` and vslsrc sets the 
+buffer PTS and DTS from the frame metadata. A property set to ``FALSE`` leaves 
+that timestamp unset, and vslsrc, which calls 
+``gst_base_src_set_do_timestamp(TRUE)``, then lets GstBaseSrc stamp the buffer 
+from the pipeline clock:
 
 .. code-block:: bash
 
-   # Use PTS from producer
-   gst-launch-1.0 vslsrc path=/tmp/camera pts=true ! ...
+   # Ignore PTS from producer
+   gst-launch-1.0 vslsrc path=/tmp/camera pts=false ! ...
 
-   # Use DTS from producer
-   gst-launch-1.0 vslsrc path=/tmp/camera dts=true ! ...
+   # Ignore DTS from producer
+   gst-launch-1.0 vslsrc path=/tmp/camera dts=false ! ...
 
 Debugging
 ---------
@@ -483,8 +490,8 @@ Debugging
 
    # vslsrc
    vslsrc:INFO creating vsl client to /tmp/camera
-   vslsrc:LOG received frame serial:1234 1920x1080 NV12
-   vslsrc:TRACE frame 1234 locked
+   vslsrc:LOG videostream frame 1920x1080 format:NV12
+   vslsrc:TRACE locked frame 1234 - delay 0:00:00.000100000
 
 **Inspect Element Details**
 
@@ -507,20 +514,19 @@ Debugging
 Troubleshooting
 ---------------
 
-**Error: "vslsink requires dmabuf enabled memory"**
+**Error: "failed to initialize DMA buffer pool"**
 
-**Cause**: Input buffers don't use DmaBuf allocator.
+**Cause**: Input buffers are in system memory and neither ``/dev/dma_heap/linux,cma`` 
+nor ``/dev/dma_heap/system`` exists.
 
-**Solution**: Ensure upstream element provides DmaBuf memory. Most hardware sources 
-(v4l2src) do this automatically. For software sources, use:
+**Solution**: Load the DMA heap driver, or use an upstream element that provides 
+DmaBuf memory (most hardware sources such as v4l2src do).
 
-.. code-block:: bash
+**Error: "no available buffers in pool"**
 
-   # Force DmaBuf allocation (requires v4l2 plugin)
-   gst-launch-1.0 videotestsrc ! \\
-       video/x-raw,format=NV12 ! \\
-       v4l2convert ! \\
-       vslsink
+**Cause**: All ``pool-size`` pooled buffers are still in use by clients.
+
+**Solution**: Increase ``pool-size`` or release frames sooner in the consumers.
 
 **Error: "failed to initialize vsl client"**
 
@@ -541,9 +547,10 @@ Troubleshooting
 
       gst-launch-1.0 vslsrc path=/tmp/camera reconnect=true ! ...
 
-**Error: "failed to lock frame - timeout"**
+**Error: "failed to acquire a frame: Connection timed out"**
 
-**Cause**: No frames received within timeout period.
+**Cause**: ``reconnect`` is ``false`` and no message arrived from the host within the 
+``timeout`` period. With ``reconnect=true`` vslsrc keeps waiting instead.
 
 **Solutions**:
 
@@ -610,43 +617,6 @@ Best Practices
 - Monitor socket files (``/tmp`` may be cleaned on boot)
 - Log pipeline errors for debugging
 - Test reconnection scenarios
-
-Performance Characteristics
----------------------------
-
-**Measured on NXP i.MX8M Plus (Quad Cortex-A53 @ 1.8GHz)**
-
-.. list-table::
-   :header-rows: 1
-   :widths: 30 20 20 30
-
-   * - Configuration
-     - Latency
-     - CPU Usage
-     - Throughput
-   * - 1080p30 NV12, 1 client
-     - <3ms
-     - <1%
-     - 60MB/s
-   * - 1080p30 NV12, 3 clients
-     - <5ms
-     - <2%
-     - 180MB/s
-   * - 4K30 NV12, 1 client
-     - <5ms
-     - <2%
-     - 240MB/s
-   * - 720p60 NV12, 2 clients
-     - <4ms
-     - 1.5%
-     - 120MB/s
-
-**Notes**:
-
-- Latency: Time from vslsink frame registration to vslsrc buffer output
-- CPU usage: Combined producer + all consumers
-- Zero-copy via DmaBuf eliminates memory bandwidth bottleneck
-- Throughput limited by IPC overhead, not memory copies
 
 API Reference
 -------------

@@ -5,7 +5,7 @@ This document catalogs tested hardware configurations for VideoStream.
 ## NXP i.MX 8M Plus
 
 **Architecture:** Cortex-A53 (quad) + Cortex-M7  
-**Codec:** Hantro VC8000E (H.264/HEVC encode/decode)  
+**Codec:** Hantro VC8000E encoder (H.264/HEVC); Hantro decoder (H.264/HEVC exposed by VideoStream)  
 **Accelerators:** G2D (GPU-based), ISI, MIPI-CSI2
 
 ### Tested Boards
@@ -25,7 +25,11 @@ This document catalogs tested hardware configurations for VideoStream.
 
 **V4L2 API:** Single-plane M2M (`V4L2_CAP_VIDEO_M2M`). The Hantro driver does not support the MPLANE API variant.
 
-**Note:** The Hantro backend also exposes a proprietary API via `/dev/mxc_hantro*`. VideoStream supports both the V4L2 and Hantro backends on this platform.
+**Note:** The Hantro backend uses the proprietary interface on `/dev/mxc_hantro_vc8000e` (encoder) and `/dev/mxc_hantro` (decoder). VideoStream supports both the V4L2 and Hantro backends on this platform; with automatic selection it uses V4L2 when its device is usable and the Hantro devices otherwise. The `VSL_CODEC_BACKEND` environment variable (`auto`, `v4l2`, `hantro`) overrides the selection.
+
+The V4L2 encoder defaults to `/dev/video0` and the decoder to `/dev/video1` when no device with the requested codec is found. `VSL_V4L2_ENCODER_DEV` and `VSL_V4L2_DECODER_DEV` override the device paths.
+
+**VideoStream codec support:** H.264 and HEVC for both encode and decode. The V4L2 encoder accepts NV12, YUYV, I420, RGBA, BGRA and ARGB input; the V4L2 decoder outputs NV12.
 
 ### Cameras
 
@@ -135,7 +139,9 @@ This document catalogs tested hardware configurations for VideoStream.
 
 **V4L2 API:** Multi-plane M2M (`V4L2_CAP_VIDEO_M2M_MPLANE`). The Wave6 driver requires MPLANE buffer types; single-plane M2M ioctls are rejected.
 
-Device paths vary across boots. VideoStream discovers devices by probing driver name and V4L2 capabilities rather than hardcoding paths.
+Device paths vary across boots. VideoStream discovers devices by probing V4L2 capabilities and the pixel formats each queue supports rather than hardcoding paths; `VSL_V4L2_ENCODER_DEV` and `VSL_V4L2_DECODER_DEV` override the discovered paths.
+
+**VideoStream codec support:** H.264 and HEVC for both encode and decode. The V4L2 encoder accepts NV12, YUYV, I420, RGBA, BGRA and ARGB input as a single contiguous plane; the V4L2 decoder outputs contiguous NV12 (`num_planes = 1`). Encoder cropping (`crop_region`) is available on this MPLANE device for RGBA, BGRA, ARGB and YUYV sources.
 
 **Encoder Input Formats:** NV12, NV21, NV16, NV61, YUYV, YU12, 422P, P010, RGB3, BGR3, ARGB, RGBA, BGRA, XRGB, and more.
 
@@ -289,20 +295,18 @@ boot
 **Interface:** MIPI CSI-2 (4-lane)  
 **DTB:** `imx95-19x19-evk-os08a20-isp-it6263-lvds0.dtb`
 
-**Verified Performance:**
+**Modes:**
 
-| Resolution | Format | Frame Rate | Status |
-|------------|--------|------------|--------|
-| 640x480 | NV12 (NeoISP) | 60 fps | ✓ |
-| 1280x720 | NV12 (NeoISP) | 60 fps | ✓ |
-| 1920x1080 | NV12 (NeoISP) | 60 fps | ✓ |
-| 3840x2160 | NV12 (NeoISP) | 30 fps | ✓ |
-| 1920x1080 | H.264 encode | 60 fps | ✓ |
-| 3840x2160 | H.264 encode | 30 fps | ✓ |
-| 1920x1080 | RAW Bayer (SBGGR10) | 60 fps | ✓ |
-| 3840x2160 | RAW Bayer (SBGGR10) | 30 fps | ✓ |
-
-30-second sustained capture (900+ frames) verified with zero drops.
+| Resolution | Format | Frame Rate |
+|------------|--------|------------|
+| 640x480 | NV12 (NeoISP) | 60 fps |
+| 1280x720 | NV12 (NeoISP) | 60 fps |
+| 1920x1080 | NV12 (NeoISP) | 60 fps |
+| 3840x2160 | NV12 (NeoISP) | 30 fps |
+| 1920x1080 | H.264 encode | 60 fps |
+| 3840x2160 | H.264 encode | 30 fps |
+| 1920x1080 | RAW Bayer (SBGGR10) | 60 fps |
+| 3840x2160 | RAW Bayer (SBGGR10) | 30 fps |
 
 **GStreamer Pipelines:**
 
