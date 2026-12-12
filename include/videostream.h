@@ -1044,9 +1044,10 @@ vsl_frame_wait(VSLClient* client, int64_t until);
  *
  * Unmaps memory if mapped. If frame was posted to a host, removes it. For a
  * frame from vsl_frame_wait() that the client has locked, unlocks it, waiting
- * for the host's reply within the client timeout. Invokes cleanup callback if
- * registered. A frame from a client that has been released with
- * vsl_client_release() can still be released.
+ * for the host's reply within the client timeout; when the unlock cannot be
+ * sent, closes the client's connection, which releases its locks on the host.
+ * Invokes cleanup callback if registered. A frame from a client that has
+ * been released with vsl_client_release() can still be released.
  *
  * @param frame Frame to release
  * @since 1.0
@@ -1069,16 +1070,18 @@ vsl_frame_release(VSLFrame* frame);
  *
  * @param frame Frame to lock
  * @return 0 when the host granted the lock, or -1 with errno set to:
- *         - ESTALE: the host has already released the frame
+ *         - ESTALE: the host has already released the frame, or the client
+ *           has connected again since the frame arrived
  *         - ENOLCK: the client holds the maximum number of locked frames
  *         - ETIMEDOUT: no reply within the client timeout; if the host grants
  *           the lock later, vsl_frame_unlock() or vsl_frame_release() releases
  *           it
  *         - ECANCELED: vsl_client_disconnect() was called during the call
  *         - ENOTCONN: the client is not connected
- *         - ECONNRESET or EPIPE: the connection was lost; the next
- *           vsl_frame_wait() connects again
- *         - EBUSY: too many requests on this client are awaiting replies
+ *         - ECONNRESET or EPIPE: the connection was lost, or the client
+ *           closed it because the host left its requests unanswered; the
+ *           client's locks are released and the next vsl_frame_wait()
+ *           connects again
  *         - EINVAL: @p frame is NULL or not from a client
  * @since 1.0
  * @memberof VSLFrame

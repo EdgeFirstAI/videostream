@@ -650,69 +650,220 @@ def _event(serial=0, error=0, locked=0, request=None):
                        0, 0, 0, 0, 0, 0, 0)
 
 
+def _grant(message, serial):
+    if message == _TRYLOCK:
+        return _event(locked=1, request=(message, serial))
+    return _event(request=(message, serial))
+
+
+class _ScriptedHost:
+    """A host on @p path that answers each control message with
+    reply(message, serial), sending nothing when it returns None.  Records
+    the messages it receives and serves one connection at a time."""
+
+    def __init__(self, path, reply=_grant):
+        self.reply = reply
+        self.received = []
+        self.connections = 0
+        self.conn = None
+        self.connected = threading.Event()
+        self.stop = threading.Event()
+        self.memfd = os.memfd_create('frame')
+        os.ftruncate(self.memfd, 64)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.listener.bind(str(path))
+        self.listener.listen(1)
+        self.listener.settimeout(0.01)
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            conn.settimeout(0.01)
+            self.conn = conn
+            self.connections += 1
+            self.connected.set()
+            with conn:
+                self.serve(conn)
+            self.conn = None
+
+    def serve(self, conn):
+        while not self.stop.is_set() and self.conn is conn:
+            try:
+                data = conn.recv(_CONTROL.size)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not data:
+                return
+            message, serial = _CONTROL.unpack(data)
+            self.received.append((message, serial))
+            reply = self.reply(message, serial)
+            if reply is not None:
+                conn.send(reply)
+
+    def send_frame(self, serial):
+        """Sends frame @p serial on the current connection."""
+        assert self.connected.wait(2.0)
+        fds = struct.pack('=i', self.memfd)
+        self.conn.sendmsg([_event(serial)],
+                          [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+
+    def drop(self):
+        """Closes the current connection."""
+        conn, self.conn = self.conn, None
+        self.connected.clear()
+        conn.shutdown(socket.SHUT_RDWR)
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(2.0)
+        self.listener.close()
+        os.close(self.memfd)
+
+
+@pytest.fixture
+def scripted_host(tmp_path):
+    hosts = []
+
+    def start(reply=_grant):
+        hosts.append(_ScriptedHost(tmp_path / 'host.vsl', reply))
+        return hosts[-1]
+
+    yield start
+    for h in hosts:
+        h.close()
+
+
 @linux_only
-def test_retry_after_lost_trylock_reply_asks_host(tmp_path):
+def test_retry_after_lost_trylock_reply_asks_host(scripted_host):
     """
     When the host drops its reply to a vsl_frame_trylock, the client unlocks
     the frame once a later reply shows the reply was lost, and a retried
     vsl_frame_trylock asks the host again.
     """
-    path = str(tmp_path / 'host.vsl')
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    listener.bind(path)
-    listener.listen(1)
-    memfd = os.memfd_create('frame')
-    os.ftruncate(memfd, 64)
-    received = []
-    stop = threading.Event()
+    dropped = []
 
-    def host():
-        conn, _ = listener.accept()
-        with conn:
-            for serial in (1, 2):
-                socket.send_fds(conn, [_event(serial)], [memfd])
-            conn.settimeout(0.01)
-            dropped = False
-            while not stop.is_set():
-                try:
-                    data = conn.recv(_CONTROL.size)
-                except socket.timeout:
-                    continue
-                if not data:
-                    return
-                message, serial = _CONTROL.unpack(data)
-                received.append((message, serial))
-                if message == _TRYLOCK and serial == 1:
-                    if not dropped:
-                        dropped = True
-                        continue
-                    reply = _event(error=_ERROR_EXPIRED,
-                                   request=(message, serial))
-                elif message == _TRYLOCK:
-                    reply = _event(locked=1, request=(message, serial))
-                else:
-                    reply = _event(error=_ERROR_INVALID_CONTROL,
-                                   request=(message, serial))
-                conn.send(reply)
+    def reply(message, serial):
+        if message == _TRYLOCK and serial == 1:
+            if not dropped:
+                dropped.append(serial)
+                return None
+            return _event(error=_ERROR_EXPIRED, request=(message, serial))
+        if message == _TRYLOCK:
+            return _grant(message, serial)
+        return _event(error=_ERROR_INVALID_CONTROL, request=(message, serial))
 
-    t = threading.Thread(target=host, daemon=True)
-    t.start()
-    try:
-        c = Client(path)
-        lib.vsl_client_set_timeout(c._ptr, 0.2)
-        f1 = _call(c.frame_wait, keep=c)
-        f2 = _call(c.frame_wait, keep=c)
+    h = scripted_host(reply)
+    c = Client(h.listener.getsockname())
+    lib.vsl_client_set_timeout(c._ptr, 0.2)
+    h.send_frame(1)
+    h.send_frame(2)
+    f1 = _call(c.frame_wait, keep=c)
+    f2 = _call(c.frame_wait, keep=c)
 
-        assert _call(_trylock, f1, keep=c) == (-1, errno.ETIMEDOUT)
-        assert _call(_trylock, f2, keep=c)[0] == 0
-        assert _call(_trylock, f1, keep=c) == (-1, errno.ESTALE)
-        assert received == [(_TRYLOCK, 1), (_TRYLOCK, 2), (_UNLOCK, 1),
-                            (_TRYLOCK, 1)]
-    finally:
-        stop.set()
-        t.join(2.0)
-        listener.close()
-        os.close(memfd)
+    assert _call(_trylock, f1, keep=c) == (-1, errno.ETIMEDOUT)
+    assert _call(_trylock, f2, keep=c)[0] == 0
+    assert _call(_trylock, f1, keep=c) == (-1, errno.ESTALE)
+    assert h.received == [(_TRYLOCK, 1), (_TRYLOCK, 2), (_UNLOCK, 1),
+                          (_TRYLOCK, 1)]
+
+
+@linux_only
+def test_unlock_and_release_after_timed_out_trylock_unlock(scripted_host):
+    """
+    vsl_frame_unlock and vsl_frame_release on a frame whose vsl_frame_trylock
+    timed out send an unlock, so a grant the host made is released.
+    """
+    h = scripted_host(lambda m, s: None if m == _TRYLOCK else _grant(m, s))
+    c = Client(h.listener.getsockname())
+    lib.vsl_client_set_timeout(c._ptr, 0.1)
+    h.send_frame(1)
+    h.send_frame(2)
+    f1 = _call(c.frame_wait, keep=c)
+    f2 = _call(c.frame_wait, keep=c)
+
+    assert _call(_trylock, f1, keep=c) == (-1, errno.ETIMEDOUT)
+    assert _call(_unlock, f1, keep=c)[0] == 0
+    assert _call(_trylock, f2, keep=c) == (-1, errno.ETIMEDOUT)
+    _call(_release, f2, keep=c)
+
+    deadline = time.monotonic() + 2.0
+    while len(h.received) < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert h.received == [(_TRYLOCK, 1), (_UNLOCK, 1), (_TRYLOCK, 2),
+                          (_UNLOCK, 2)]
+
+
+@linux_only
+def test_trylock_on_frame_from_earlier_connection_is_stale(scripted_host):
+    """
+    After the client connects again, vsl_frame_trylock on a frame from the
+    earlier connection fails with ESTALE without asking the host, and a lock
+    on a new frame with the same serial does not mark the earlier frame.
+    """
+    h = scripted_host()
+    c = Client(h.listener.getsockname())
+    lib.vsl_client_set_timeout(c._ptr, 1.0)
+    h.send_frame(1)
+    old = _call(c.frame_wait, keep=c)
+
+    h.drop()
+    with pytest.raises(RuntimeError):
+        _call(c.frame_wait, keep=c)
+    t, outcome = _call_in_thread(c.frame_wait)
+    assert h.connected.wait(2.0)
+    h.send_frame(1)
+    t.join(2.0)
+    new = outcome['result']
+    assert h.connections == 2
+
+    assert _call(_trylock, old, keep=c) == (-1, errno.ESTALE)
+    assert _call(_trylock, new, keep=c)[0] == 0
+    assert _call(_unlock, old, keep=c)[0] == 0
+    assert _call(_unlock, new, keep=c)[0] == 0
+    assert h.received == [(_TRYLOCK, 1), (_UNLOCK, 1)]
+
+
+@linux_only
+def test_unanswered_requests_reset_connection(scripted_host):
+    """
+    When the host leaves every request slot unanswered, vsl_frame_trylock
+    closes the connection and fails with ECONNRESET, and the next
+    vsl_frame_wait connects again.
+    """
+    answer = threading.Event()
+    h = scripted_host(
+        lambda m, s: _grant(m, s) if answer.is_set() or m == _UNLOCK else None)
+    c = Client(h.listener.getsockname())
+    lib.vsl_client_set_timeout(c._ptr, 0.02)
+
+    frames, results = [], []
+    for serial in range(1, 18):
+        h.send_frame(serial)
+        frames.append(_call(c.frame_wait, keep=c))
+        results.append(_call(_trylock, frames[-1], keep=c))
+        if results[-1][1] == errno.ECONNRESET:
+            break
+    assert results[:-1] == [(-1, errno.ETIMEDOUT)] * 16
+    assert results[-1] == (-1, errno.ECONNRESET)
+
+    answer.set()
+    lib.vsl_client_set_timeout(c._ptr, 1.0)
+    t, outcome = _call_in_thread(c.frame_wait)
+    deadline = time.monotonic() + 2.0
+    while h.connections < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert h.connections == 2
+    h.send_frame(1)
+    t.join(2.0)
+    f = outcome['result']
+    assert _call(_trylock, f, keep=c)[0] == 0
 
 
 def test_repeated_trylock_takes_one_lock(tmp_path):

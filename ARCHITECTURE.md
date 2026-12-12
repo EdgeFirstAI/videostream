@@ -107,7 +107,7 @@ graph TB
 | `UNLOCK_REQUEST` | Client → Host | Release frame |
 | `UNLOCK_RESPONSE` | Host → Client | Release confirmed or refused |
 
-Each response names the request it answers (serial and message). The client waits for each response within the client timeout. A response that arrives after its request timed out is matched to that request, and a request whose response the host dropped is treated as possibly granted, so its lock is released. Frame events that arrive while the client waits for a response are kept for the next `vsl_frame_wait()`. Responses from hosts that do not name their request are matched in arrival order, and the client reconnects when such a response cannot be matched.
+Each response names the request it answers (serial and message). The client waits for each response within the client timeout. A response that arrives after its request timed out is matched to that request, and a request whose response the host dropped is treated as possibly granted, so its lock is released. Unlocking or releasing a frame whose lock request is still awaiting a response sends an unlock. When the client cannot send a needed unlock, or the host leaves all of its requests unanswered, the client closes the connection, which releases its locks on the host. Frames received before the client last connected cannot be locked. Frame events that arrive while the client waits for a response are kept for the next `vsl_frame_wait()`. Responses from hosts that do not name their request are matched in arrival order, and the client reconnects when such a response cannot be matched.
 
 ### Frame Lifecycle
 

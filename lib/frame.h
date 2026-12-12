@@ -67,11 +67,13 @@ struct vsl_frame {
     VSLClient*               client;
     enum vsl_frame_allocator allocator;
     char*                    path;
-    // Set while the client holds a lock on the frame, and the neighbours in
-    // the list of frames the client has returned.
-    bool      client_locked;
-    VSLFrame* client_prev;
-    VSLFrame* client_next;
+    // Set while the client holds a lock on the frame, the client connection
+    // the frame arrived on, and the neighbours in the list of frames the
+    // client has returned.
+    bool         client_locked;
+    unsigned int client_connection;
+    VSLFrame*    client_prev;
+    VSLFrame*    client_next;
 };
 
 struct vsl_frame_control {

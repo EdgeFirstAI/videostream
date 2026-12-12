@@ -276,6 +276,7 @@ get_caps(GstBaseSrc* src, GstCaps* filter)
     if (format == GST_VIDEO_FORMAT_UNKNOWN) {
 
         GST_ERROR_OBJECT(vslsrc, "unknown video format");
+        vsl_frame_release(frame);
         return gst_pad_get_pad_template_caps(GST_BASE_SRC_PAD(src));
     }
 
@@ -336,14 +337,24 @@ release_frame(void* data)
     g_rec_mutex_unlock(&vslsrc->mutex);
 }
 
+// Returns TRUE when unlock() has been called since the last unlock_stop() or
+// wait_playing().
+static gboolean
+is_flushing(VslSrc* vslsrc)
+{
+    return g_atomic_int_get(&vslsrc->flush_seq) !=
+           g_atomic_int_get(&vslsrc->flush_done);
+}
+
 // Waits while the element is paused after unlock() cancelled a wait or lock.
 // Returns GST_FLOW_OK once it is playing again, or the flow return to stop
-// with.
+// with. An unlock() made while waiting stays pending.
 static GstFlowReturn
 wait_playing(VslSrc* vslsrc)
 {
-    GstFlowReturn ret = gst_base_src_wait_playing(GST_BASE_SRC(vslsrc));
-    if (ret == GST_FLOW_OK) { g_atomic_int_set(&vslsrc->flushing, 0); }
+    gint          seen = g_atomic_int_get(&vslsrc->flush_seq);
+    GstFlowReturn ret  = gst_base_src_wait_playing(GST_BASE_SRC(vslsrc));
+    if (ret == GST_FLOW_OK) { g_atomic_int_set(&vslsrc->flush_done, seen); }
     return ret;
 }
 
@@ -370,7 +381,7 @@ create(GstPushSrc* src, GstBuffer** buf)
 next_frame:;
     VSLFrame* frame = NULL;
     while (!frame) {
-        if (g_atomic_int_get(&vslsrc->flushing)) {
+        if (is_flushing(vslsrc)) {
             GstFlowReturn ret = wait_playing(vslsrc);
             if (ret != GST_FLOW_OK) { return ret; }
         }
@@ -449,16 +460,15 @@ next_frame:;
         int64_t serial = vsl_frame_serial(frame);
         vsl_frame_release(frame);
 
-        if (lock_errno == ECANCELED || g_atomic_int_get(&vslsrc->flushing)) {
+        if (lock_errno == ECANCELED || is_flushing(vslsrc)) {
             GstFlowReturn ret = wait_playing(vslsrc);
             if (ret != GST_FLOW_OK) { return ret; }
             goto next_frame;
         }
 
         if (lock_errno == ESTALE || lock_errno == ENOLCK ||
-            lock_errno == ETIMEDOUT || lock_errno == EBUSY ||
-            lock_errno == ENOTCONN || lock_errno == ECONNRESET ||
-            lock_errno == EPIPE) {
+            lock_errno == ETIMEDOUT || lock_errno == ENOTCONN ||
+            lock_errno == ECONNRESET || lock_errno == EPIPE) {
             GST_WARNING_OBJECT(vslsrc,
                                "skipping frame %ld: %s",
                                serial,
@@ -528,7 +538,7 @@ unlock(GstBaseSrc* src)
 {
     VslSrc* vslsrc = VSL_SRC(src);
 
-    g_atomic_int_set(&vslsrc->flushing, 1);
+    g_atomic_int_inc(&vslsrc->flush_seq);
     if (vslsrc->client) { vsl_client_disconnect(vslsrc->client); }
 
     return TRUE;
@@ -539,7 +549,7 @@ unlock_stop(GstBaseSrc* src)
 {
     VslSrc* vslsrc = VSL_SRC(src);
 
-    g_atomic_int_set(&vslsrc->flushing, 0);
+    g_atomic_int_set(&vslsrc->flush_done, g_atomic_int_get(&vslsrc->flush_seq));
 
     return TRUE;
 }

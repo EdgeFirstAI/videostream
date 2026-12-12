@@ -65,6 +65,7 @@ struct vsl_client {
     struct queued_frame  queued[MAX_QUEUED_FRAMES];
     int                  n_queued;
     VSLFrame*            frames;
+    unsigned int         connection;
     atomic_int           refs;
     bool                 released;
 };
@@ -171,9 +172,10 @@ static void
 link_frame(VSLClient* client, VSLFrame* frame)
 {
     atomic_fetch_add(&client->refs, 1);
-    frame->client      = client;
-    frame->client_prev = NULL;
-    frame->client_next = client->frames;
+    frame->client            = client;
+    frame->client_connection = client->connection;
+    frame->client_prev       = NULL;
+    frame->client_next       = client->frames;
     if (client->frames) { client->frames->client_prev = frame; }
     client->frames = frame;
 }
@@ -305,8 +307,10 @@ push_request(VSLClient* client, enum vsl_frame_message message, int64_t serial)
     return req->id;
 }
 
-// Sends an unlock for @p serial without waiting for its reply.
-static void
+// Sends an unlock for @p serial without waiting for its reply, unless one is
+// already awaiting its reply or the client is not connected.
+// Returns 0, or -1 when the unlock could not be sent.
+static int
 send_unlock_now(VSLClient* client, int64_t serial)
 {
     struct vsl_frame_control control;
@@ -316,11 +320,11 @@ send_unlock_now(VSLClient* client, int64_t serial)
 
     if (client->sock < 0 ||
         find_request(client, VSL_FRAME_UNLOCK, serial) >= 0) {
-        return;
+        return 0;
     }
 
     uint32_t id = push_request(client, VSL_FRAME_UNLOCK, serial);
-    if (!id) { return; }
+    if (!id) { return -1; }
 
     ssize_t ret = send(client->sock,
                        &control,
@@ -333,7 +337,23 @@ send_unlock_now(VSLClient* client, int64_t serial)
                 (long) serial,
                 strerror(errno));
         remove_request(client, find_request_id(client, id));
+        return -1;
     }
+
+    return 0;
+}
+
+// Returns the frame from the current connection with @p serial, or NULL.
+static VSLFrame*
+find_frame(VSLClient* client, int64_t serial)
+{
+    for (VSLFrame* frame = client->frames; frame; frame = frame->client_next) {
+        if (frame->client_connection == client->connection &&
+            vsl_frame_serial(frame) == serial) {
+            return frame;
+        }
+    }
+    return NULL;
 }
 
 // Removes the request at @p idx, whose reply is @p reply or was lost when
@@ -341,43 +361,42 @@ send_unlock_now(VSLClient* client, int64_t serial)
 // still has it and no unlock for it is awaiting a reply; when the frame has
 // been released it is unlocked. A trylock whose reply was lost is unlocked
 // unless the client holds the frame locked.
-static void
+// Returns 0, or -1 when an unlock could not be sent.
+static int
 settle_request(VSLClient* client, int idx, const struct vsl_frame_event* reply)
 {
     struct request_entry req = client->requests[idx];
     remove_request(client, idx);
 
-    if (req.message != VSL_FRAME_TRYLOCK) { return; }
-    if (reply && (reply->error || !reply->info.locked)) { return; }
-    if (find_request(client, VSL_FRAME_UNLOCK, req.serial) >= 0) { return; }
+    if (req.message != VSL_FRAME_TRYLOCK) { return 0; }
+    if (reply && (reply->error || !reply->info.locked)) { return 0; }
+    if (find_request(client, VSL_FRAME_UNLOCK, req.serial) >= 0) { return 0; }
 
-    for (VSLFrame* frame = client->frames; frame; frame = frame->client_next) {
-        if (vsl_frame_serial(frame) == req.serial) {
-            if (frame->client_locked) { return; }
-            if (reply) {
-                frame->client_locked = true;
-                return;
-            }
-            break;
-        }
+    VSLFrame* frame = find_frame(client, req.serial);
+    if (frame && frame->client_locked) { return 0; }
+    if (frame && reply) {
+        frame->client_locked = true;
+        return 0;
     }
 
-    send_unlock_now(client, req.serial);
+    return send_unlock_now(client, req.serial);
 }
 
 // Matches @p reply to the request it answers. Requests ahead of that request
 // have lost their replies and are settled as such. A reply that does not name
 // its request answers the oldest request; when more than one request is
 // awaiting a reply such a reply cannot be matched and the socket is closed.
-// When the matched request has @p own_id, removes it and returns 1; when the
-// request with @p own_id has lost its reply or the socket was closed, returns
-// -1 (sets errno); otherwise returns 0.
+// When an unlock needed to settle a request cannot be sent, the socket is
+// closed. When the matched request has @p own_id, removes it and returns 1;
+// when the request with @p own_id has lost its reply or the socket was closed,
+// returns -1 (sets errno); otherwise returns 0.
 static int
 handle_reply(VSLClient*                    client,
              const struct vsl_frame_event* reply,
              uint32_t                      own_id)
 {
-    int match = 0;
+    int  match  = 0;
+    bool failed = false;
 
     if (reply_names_request(reply)) {
         match = find_request(client, reply_message(reply), reply_serial(reply));
@@ -393,15 +412,22 @@ handle_reply(VSLClient*                    client,
     bool own_lost = false;
     for (int i = 0; i < match; i++) {
         if (client->requests[0].id == own_id) { own_lost = true; }
-        settle_request(client, 0, NULL);
+        if (settle_request(client, 0, NULL)) { failed = true; }
     }
 
-    if (own_id && client->requests[0].id == own_id) {
+    bool own = own_id && client->requests[0].id == own_id;
+    if (own) {
         remove_request(client, 0);
-        return 1;
+    } else if (settle_request(client, 0, reply)) {
+        failed = true;
     }
 
-    settle_request(client, 0, reply);
+    if (failed) {
+        close_client_socket(client);
+        errno = ECONNRESET;
+        return -1;
+    }
+    if (own) { return 1; }
     if (own_lost) {
         errno = ETIMEDOUT;
         return -1;
@@ -494,7 +520,7 @@ send_control(VSLClient*                      client,
 
 // Waits until @p deadline_us for the reply to the request with @p id. Frame
 // events that arrive first are queued and replies to other requests are
-// matched to them.
+// matched to them; the deadline also bounds the time spent reading them.
 // Returns 0 with @p reply filled, or -1 (sets errno). The socket is closed on
 // a socket error.
 static int
@@ -522,17 +548,21 @@ wait_reply(VSLClient*              client,
         if (ret > 0) {
             if (event.info.serial) {
                 queue_frame(client, &event, handle);
-                continue;
+            } else {
+                close_aux_handle_if_valid(handle);
+
+                int matched = handle_reply(client, &event, id);
+                if (matched > 0) {
+                    *reply = event;
+                    return 0;
+                }
+                if (matched < 0) { return -1; }
             }
 
-            close_aux_handle_if_valid(handle);
-
-            int matched = handle_reply(client, &event, id);
-            if (matched > 0) {
-                *reply = event;
-                return 0;
+            if (get_timestamp_us() >= deadline_us) {
+                errno = ETIMEDOUT;
+                return -1;
             }
-            if (matched < 0) { return -1; }
             continue;
         }
 
@@ -565,17 +595,21 @@ wait_reply(VSLClient*              client,
 // Sends @p message for @p serial, or joins an identical request already
 // awaiting its reply, and waits for the reply within the client timeout. A
 // request whose reply does not arrive in time stays recorded so its reply is
-// matched when it arrives.
+// matched when it arrives. When MAX_REQUESTS are awaiting replies the socket
+// is closed. @p sent is set when the request was sent or joined.
 // Returns 0 with @p reply filled, or -1 (sets errno).
 static int
 request(VSLClient*              client,
         unsigned int            gen,
         enum vsl_frame_message  message,
         int64_t                 serial,
-        struct vsl_frame_event* reply)
+        struct vsl_frame_event* reply,
+        bool*                   sent)
 {
     int64_t deadline = get_timestamp_us() +
                        (int64_t) atomic_load(&client->sock_timeout_ms) * 1000;
+
+    *sent = false;
 
     if (client->sock < 0) {
         errno = ENOTCONN;
@@ -590,7 +624,8 @@ request(VSLClient*              client,
     } else {
         id = push_request(client, message, serial);
         if (!id) {
-            errno = EBUSY;
+            close_client_socket(client);
+            errno = ECONNRESET;
             return -1;
         }
 
@@ -608,27 +643,50 @@ request(VSLClient*              client,
         }
     }
 
+    *sent = true;
     return wait_reply(client, gen, id, reply, deadline);
 }
 
+// Sends an unlock without waiting for its reply when a trylock for @p frame
+// is awaiting its reply, closing the socket when it cannot be sent.
+// Returns 0, or -1 with errno ECONNRESET when the socket was closed.
+static int
+unlock_pending_trylock(VSLClient* client, VSLFrame* frame)
+{
+    if (frame->client_connection != client->connection ||
+        find_request(client, VSL_FRAME_TRYLOCK, vsl_frame_serial(frame)) < 0) {
+        return 0;
+    }
+
+    if (send_unlock_now(client, vsl_frame_serial(frame))) {
+        close_client_socket(client);
+        errno = ECONNRESET;
+        return -1;
+    }
+    return 0;
+}
+
 // Sends an unlock for @p frame when the client holds a lock on it and waits
-// for the reply.
+// for the reply. The frame stays marked locked when the unlock was not sent.
+// When a trylock for the frame is awaiting its reply, sends an unlock without
+// waiting.
 // Returns 0 on success or when no lock is held, or -1 (sets errno).
 static int
 unlock_frame(VSLClient* client, unsigned int gen, VSLFrame* frame)
 {
     struct vsl_frame_event reply;
+    bool                   sent;
 
-    if (!frame->client_locked) { return 0; }
-    frame->client_locked = false;
+    if (!frame->client_locked) { return unlock_pending_trylock(client, frame); }
 
-    if (request(client,
-                gen,
-                VSL_FRAME_UNLOCK,
-                vsl_frame_serial(frame),
-                &reply)) {
-        return -1;
-    }
+    int ret = request(client,
+                      gen,
+                      VSL_FRAME_UNLOCK,
+                      vsl_frame_serial(frame),
+                      &reply,
+                      &sent);
+    if (sent) { frame->client_locked = false; }
+    if (ret) { return -1; }
 
     if (reply.error) {
 #ifndef NDEBUG
@@ -969,6 +1027,7 @@ vsl_frame_wait(VSLClient* client, int64_t until)
                     continue;
                 }
                 client->sock = sock;
+                client->connection++;
             }
 
             ssize_t ret = recv_message(client, &event, &handle);
@@ -1156,16 +1215,30 @@ vsl_frame_trylock(VSLFrame* frame)
         return -1;
     }
 
+    if (is_cancelled(client, gen)) {
+        pthread_mutex_unlock(&client->lock);
+        errno = ECANCELED;
+        return -1;
+    }
+
+    if (frame->client_connection != client->connection) {
+        pthread_mutex_unlock(&client->lock);
+        errno = ESTALE;
+        return -1;
+    }
+
     if (frame->client_locked) {
         pthread_mutex_unlock(&client->lock);
         return 0;
     }
 
-    int ret = request(client,
-                      gen,
-                      VSL_FRAME_TRYLOCK,
-                      vsl_frame_serial(frame),
-                      &reply);
+    bool sent;
+    int  ret = request(client,
+                       gen,
+                       VSL_FRAME_TRYLOCK,
+                       vsl_frame_serial(frame),
+                       &reply,
+                       &sent);
 
     if (ret == 0 && reply.error) {
 #ifndef NDEBUG
@@ -1216,7 +1289,13 @@ vsl_frame_unlock(VSLFrame* frame)
         return -1;
     }
 
-    int ret = client->released ? 0 : unlock_frame(client, gen, frame);
+    int ret = 0;
+    if (is_cancelled(client, gen)) {
+        errno = ECANCELED;
+        ret   = -1;
+    } else if (!client->released) {
+        ret = unlock_frame(client, gen, frame);
+    }
 
     err = errno;
     pthread_mutex_unlock(&client->lock);
@@ -1234,8 +1313,9 @@ client_release_frame(VSLFrame* frame)
 
     bool locked = pthread_mutex_lock(&client->lock) == 0;
 
-    if (locked && frame->client_locked && !client->released) {
-        unlock_frame(client, gen, frame);
+    if (locked && !client->released && unlock_frame(client, gen, frame) &&
+        frame->client_locked) {
+        close_client_socket(client);
     }
     unlink_frame(client, frame);
 

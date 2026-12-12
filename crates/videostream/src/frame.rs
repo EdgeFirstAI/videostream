@@ -239,7 +239,8 @@ impl Frame {
     /// # Errors
     ///
     /// Returns [`Error::Io`] carrying the OS error:
-    /// - `ESTALE`: the host has already released the frame.
+    /// - `ESTALE`: the host has already released the frame, or the client has
+    ///   connected again since the frame arrived.
     /// - `ENOLCK`: the client holds the maximum number of locked frames.
     /// - `ETIMEDOUT` ([`io::ErrorKind::TimedOut`]): no reply within the client
     ///   timeout; a lock the host grants later is released by [`Frame::unlock`]
@@ -247,9 +248,10 @@ impl Frame {
     /// - `ECANCELED`: [`Client::disconnect`](crate::client::Client::disconnect)
     ///   was called during the call.
     /// - `ENOTCONN`: the client is not connected.
-    /// - `ECONNRESET` or `EPIPE`: the connection was lost; the next
+    /// - `ECONNRESET` or `EPIPE`: the connection was lost, or the client closed
+    ///   it because the host left its requests unanswered; the client's locks
+    ///   are released and the next
     ///   [`Client::get_frame`](crate::client::Client::get_frame) connects again.
-    /// - `EBUSY`: too many requests on the client are awaiting replies.
     ///
     /// # Scope of the lock
     ///
