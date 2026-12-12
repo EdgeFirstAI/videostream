@@ -194,8 +194,8 @@ GStreamer buffers.
      - UNIX socket path to connect to host. Must match vslsink path.
    * - ``timeout``
      - Float (seconds)
-     - ``0.0``
-     - Socket timeout in seconds. 0 = infinite wait.
+     - ``1.0``
+     - Seconds to wait for data, or for a reply to a frame lock, from the host. 0 uses the library default of 1 second. Without ``reconnect`` a receive timeout ends the stream with an error.
    * - ``dts``
      - Boolean
      - ``FALSE``
@@ -207,7 +207,7 @@ GStreamer buffers.
    * - ``reconnect``
      - Boolean
      - ``FALSE``
-     - Automatically reconnect if connection lost.
+     - Automatically reconnect if connection lost, and keep waiting when no frame arrives within ``timeout``.
 
 **Supported Formats**
 
@@ -238,12 +238,13 @@ vslsrc auto-negotiates caps based on received frame metadata:
 - Creates VSL Client on ``start()``
 - Configures live source with ``gst_base_src_set_live(TRUE)``
 - On each frame request (``create()``):
-  1. Calls ``vsl_frame_wait()`` to lock next frame
+  1. Calls ``vsl_frame_wait()`` to receive the next frame
   2. Extracts frame metadata (width, height, fourcc, timestamp)
-  3. Negotiates caps if format changed
+  3. Locks the frame with ``vsl_frame_trylock()``; a frame the host has already released, or that cannot be locked in time, is skipped and the next one is used
   4. Wraps DmaBuf FD in GstDmaBufMemory
   5. Creates GstBuffer with memory and metadata
   6. Attaches frame unlock callback to buffer dispose
+- Implements ``unlock()`` with ``vsl_client_disconnect()``; a wait or lock cancelled by it waits in ``gst_base_src_wait_playing()`` and continues once the element is playing again
 - Unlocks frame with ``vsl_frame_unlock()`` when buffer finalized
 - Disconnects and releases client on ``stop()``
 

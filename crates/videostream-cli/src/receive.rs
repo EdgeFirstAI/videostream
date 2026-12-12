@@ -65,7 +65,7 @@ pub fn execute(args: Args, json: bool) -> Result<(), CliError> {
     );
 
     while frame_count < max_frames && !term.load(Ordering::Relaxed) {
-        // Get frame with timeout (0 = wait indefinitely)
+        // Accept the next frame; waits up to the client timeout
         let frame = match client.get_frame(0) {
             Ok(f) => f,
             Err(e) => {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Ⓒ 2025 Au-Zone Technologies. All Rights Reserved.
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -14,10 +16,6 @@
 
 #include "videostream.h"
 #include "vslsrc.h"
-
-static GstStateChangeReturn (*ptr_to_default_change_state)(
-    GstElement*    element,
-    GstStateChange transition);
 
 GST_DEBUG_CATEGORY_STATIC(vsl_src_debug_category);
 #define GST_CAT_DEFAULT vsl_src_debug_category
@@ -278,6 +276,7 @@ get_caps(GstBaseSrc* src, GstCaps* filter)
     if (format == GST_VIDEO_FORMAT_UNKNOWN) {
 
         GST_ERROR_OBJECT(vslsrc, "unknown video format");
+        vsl_frame_release(frame);
         return gst_pad_get_pad_template_caps(GST_BASE_SRC_PAD(src));
     }
 
@@ -312,8 +311,7 @@ release_frame(void* data)
     if (!frame) { return; }
     if (!vslsrc->client) {
         g_rec_mutex_lock(&vslsrc->mutex);
-        close(vsl_frame_handle(frame));
-        vsl_frame_munmap(frame);
+        vsl_frame_release(frame);
         g_rec_mutex_unlock(&vslsrc->mutex);
         return;
     }
@@ -339,6 +337,27 @@ release_frame(void* data)
     g_rec_mutex_unlock(&vslsrc->mutex);
 }
 
+// Returns TRUE when unlock() has been called since the last unlock_stop() or
+// wait_playing().
+static gboolean
+is_flushing(VslSrc* vslsrc)
+{
+    return g_atomic_int_get(&vslsrc->flush_seq) !=
+           g_atomic_int_get(&vslsrc->flush_done);
+}
+
+// Waits while the element is paused after unlock() cancelled a wait or lock.
+// Returns GST_FLOW_OK once it is playing again, or the flow return to stop
+// with. An unlock() made while waiting stays pending.
+static GstFlowReturn
+wait_playing(VslSrc* vslsrc)
+{
+    gint          seen = g_atomic_int_get(&vslsrc->flush_seq);
+    GstFlowReturn ret  = gst_base_src_wait_playing(GST_BASE_SRC(vslsrc));
+    if (ret == GST_FLOW_OK) { g_atomic_int_set(&vslsrc->flush_done, seen); }
+    return ret;
+}
+
 static GstFlowReturn
 create(GstPushSrc* src, GstBuffer** buf)
 {
@@ -359,14 +378,35 @@ create(GstPushSrc* src, GstBuffer** buf)
                      vslsrc->last_serial + 1,
                      GST_STIME_ARGS(GST_CLOCK_DIFF(vslsrc->last_time, now)));
 
-    g_rec_mutex_lock(&vslsrc->mutex);
-    VSLFrame* frame = vsl_frame_wait(vslsrc->client, 0);
-    g_rec_mutex_unlock(&vslsrc->mutex);
+next_frame:;
+    VSLFrame* frame = NULL;
+    while (!frame) {
+        if (is_flushing(vslsrc)) {
+            GstFlowReturn ret = wait_playing(vslsrc);
+            if (ret != GST_FLOW_OK) { return ret; }
+        }
 
-    if (!frame) {
+        g_rec_mutex_lock(&vslsrc->mutex);
+        frame          = vsl_frame_wait(vslsrc->client, 0);
+        int wait_errno = errno;
+        g_rec_mutex_unlock(&vslsrc->mutex);
+
+        if (frame) { break; }
+
+        if (wait_errno == ECANCELED) {
+            GstFlowReturn ret = wait_playing(vslsrc);
+            if (ret != GST_FLOW_OK) { return ret; }
+            continue;
+        }
+
+        if (wait_errno == ETIMEDOUT && vslsrc->reconnect) {
+            GST_DEBUG_OBJECT(vslsrc, "no frame within the timeout, waiting");
+            continue;
+        }
+
         GST_ERROR_OBJECT(vslsrc,
                          "failed to acquire a frame: %s",
-                         strerror(errno));
+                         strerror(wait_errno));
         return GST_FLOW_ERROR;
     }
 
@@ -412,15 +452,34 @@ create(GstPushSrc* src, GstBuffer** buf)
     now = clock ? gst_clock_get_time(clock) : 0;
 
     g_rec_mutex_lock(&vslsrc->mutex);
-    int err = vsl_frame_trylock(frame);
+    int err        = vsl_frame_trylock(frame);
+    int lock_errno = errno;
     g_rec_mutex_unlock(&vslsrc->mutex);
 
     if (err) {
+        int64_t serial = vsl_frame_serial(frame);
+        vsl_frame_release(frame);
+
+        if (lock_errno == ECANCELED || is_flushing(vslsrc)) {
+            GstFlowReturn ret = wait_playing(vslsrc);
+            if (ret != GST_FLOW_OK) { return ret; }
+            goto next_frame;
+        }
+
+        if (lock_errno == ESTALE || lock_errno == ENOLCK ||
+            lock_errno == ETIMEDOUT || lock_errno == ENOTCONN ||
+            lock_errno == ECONNRESET || lock_errno == EPIPE) {
+            GST_WARNING_OBJECT(vslsrc,
+                               "skipping frame %ld: %s",
+                               serial,
+                               strerror(lock_errno));
+            goto next_frame;
+        }
+
         GST_ERROR_OBJECT(vslsrc,
                          "failed to lock frame %ld: %s",
-                         vsl_frame_serial(frame),
-                         strerror(errno));
-        vsl_frame_release(frame);
+                         serial,
+                         strerror(lock_errno));
         return GST_FLOW_ERROR;
     }
 
@@ -474,23 +533,25 @@ create(GstPushSrc* src, GstBuffer** buf)
     return GST_FLOW_OK;
 }
 
-static GstStateChangeReturn
-change_state(GstElement* element, GstStateChange transition)
+static gboolean
+unlock(GstBaseSrc* src)
 {
+    VslSrc* vslsrc = VSL_SRC(src);
 
-    VslSrc* vslsrc = VSL_SRC(element);
+    g_atomic_int_inc(&vslsrc->flush_seq);
+    if (vslsrc->client) { vsl_client_disconnect(vslsrc->client); }
 
-    switch (transition) {
+    return TRUE;
+}
 
-    case GST_STATE_CHANGE_PLAYING_TO_PAUSED:
-        vsl_client_disconnect(vslsrc->client);
-        break;
+static gboolean
+unlock_stop(GstBaseSrc* src)
+{
+    VslSrc* vslsrc = VSL_SRC(src);
 
-    default:
-        break;
-    }
+    g_atomic_int_set(&vslsrc->flush_done, g_atomic_int_get(&vslsrc->flush_seq));
 
-    return ptr_to_default_change_state(element, transition);
+    return TRUE;
 }
 
 static void
@@ -499,8 +560,6 @@ vsl_src_class_init(VslSrcClass* klass)
     GObjectClass*    gobject_class  = G_OBJECT_CLASS(klass);
     GstBaseSrcClass* base_src_class = GST_BASE_SRC_CLASS(klass);
     GstPushSrcClass* push_src_class = GST_PUSH_SRC_CLASS(klass);
-
-    GstElementClass* element = GST_ELEMENT_CLASS(klass);
 
     gst_element_class_set_static_metadata(GST_ELEMENT_CLASS(klass),
                                           "VideoStream Source",
@@ -519,15 +578,13 @@ vsl_src_class_init(VslSrcClass* klass)
     gobject_class->dispose      = dispose;
     gobject_class->finalize     = finalize;
 
-    base_src_class->start    = start;
-    base_src_class->stop     = stop;
-    base_src_class->get_caps = get_caps;
+    base_src_class->start       = start;
+    base_src_class->stop        = stop;
+    base_src_class->get_caps    = get_caps;
+    base_src_class->unlock      = unlock;
+    base_src_class->unlock_stop = unlock_stop;
 
     push_src_class->create = create;
-
-    ptr_to_default_change_state = element->change_state;
-
-    element->change_state = change_state;
 
     properties[PROP_PATH] =
         g_param_spec_string("path",
@@ -539,7 +596,8 @@ vsl_src_class_init(VslSrcClass* klass)
     properties[PROP_TIMEOUT] =
         g_param_spec_float("timeout",
                            "Socket Timeout",
-                           "Client socket timeout value (secs)",
+                           "Seconds to wait for data from the host before a "
+                           "receive times out",
                            0.0F,
                            // Ballparked max value of one day
                            86400.0F,

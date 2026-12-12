@@ -374,7 +374,7 @@ vsl_frame_release(VSLFrame* frame)
     vsl_frame_munmap(frame);
 
     if (frame->host) { vsl_host_drop(frame->host, frame); }
-    if (frame->client) { vsl_frame_unlock(frame); }
+    if (frame->client) { client_release_frame(frame); }
 
     vsl_frame_unalloc(frame);
     if (frame->cleanup) { frame->cleanup(frame); }
