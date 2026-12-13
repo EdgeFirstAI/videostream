@@ -7,7 +7,7 @@ providing zero-copy frame sharing, V4L2 camera capture, and hardware-accelerated
 Originally developed as part of the DeepView project, VideoStream is now the foundation for 
 EdgeFirst Perception's video pipeline and is available as a standalone library for embedded vision applications.
 
-Version: **2.6.1**
+Version: **2.7.0**
 
 Core Capabilities
 -----------------
