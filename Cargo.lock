@@ -269,9 +269,9 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tensor"
-version = "0.42.0"
+version = "0.42.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20b6686340800b096dc51ea5839f5af289b69e61d554cee26e6a8132be33b050"
+checksum = "81270856ac30934304787b43b56aa57216d752568c6c1a62ea5e92ea879f1e96"
 dependencies = [
  "dma-heap",
  "edgefirst-tensor-abi",
@@ -290,15 +290,15 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tensor-abi"
-version = "0.42.0"
+version = "0.42.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "954bc5a230ef9163b0cd705bbc4b79a9e0db4132ecf796c508bfce98d38280a2"
+checksum = "63e1efcd99cd8f5e1a5d6707b9e0d0aa1c802139f81395afe55838645deddbcb"
 
 [[package]]
 name = "edgefirst-tensor-ffi"
-version = "0.42.0"
+version = "0.42.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa10cd6a763887946c5ce423519c9ddbc38f0c90c773d902b88e66f11dd35d53"
+checksum = "6d8ed82f8de2a727d0d6d6324a85668444d28ed9c47107034559b8c6a3cc7bbf"
 dependencies = [
  "edgefirst-tensor-abi",
 ]
