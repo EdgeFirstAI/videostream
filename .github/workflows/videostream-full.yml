@@ -138,7 +138,7 @@ jobs:
             --cov=videostream --cov-report=xml:build/coverage_python.xml \
             --junitxml=build/pytest_results.xml
 
-      - uses: EdgeFirstAI/.github/.github/actions/setup-rust@ad2200822d8eaeba41b0da755480d1cbf41563d1  # v5.6.0
+      - uses: EdgeFirstAI/.github/.github/actions/setup-rust@bb8c00b79cda6224f7e68a072583e1092fe44305  # v5.7.0
         with:
           components: llvm-tools-preview
           tools: cargo-llvm-cov,cargo-nextest
@@ -347,7 +347,7 @@ jobs:
           path: board-coverage
           merge-multiple: true
 
-      - uses: EdgeFirstAI/.github/.github/actions/setup-rust@ad2200822d8eaeba41b0da755480d1cbf41563d1  # v5.6.0
+      - uses: EdgeFirstAI/.github/.github/actions/setup-rust@bb8c00b79cda6224f7e68a072583e1092fe44305  # v5.7.0
         with:
           components: llvm-tools-preview
           cache-key: board-coverage
