@@ -11,7 +11,7 @@ on:
 jobs:
   tag:
     if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
-    uses: EdgeFirstAI/.github/.github/workflows/tag-release.yml@ad2200822d8eaeba41b0da755480d1cbf41563d1  # v5.6.0
+    uses: EdgeFirstAI/.github/.github/workflows/tag-release.yml@bb8c00b79cda6224f7e68a072583e1092fe44305  # v5.7.0
     with:
       # No tag unless release.yml is green for the release-branch head being
       # merged: the one place "the artifacts exist before the tag" is enforced.
